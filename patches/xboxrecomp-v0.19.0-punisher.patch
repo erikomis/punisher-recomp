@@ -316,21 +316,25 @@ index 87788ed..7395024 100644
 +
  #endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..aa88b4e 100644
+index fa82d87..a5c935c 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
-@@ -209,6 +209,10 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
+@@ -209,6 +209,14 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
   * flip (nv2a_flip_hold.h). The swap's interval comes from the NO_OPERATION
   * D3D pushes before it, software method 1. */
  #define NV097_NO_OPERATION                0x0100
 +/* A host's stand-in for D3D's GPU interrupt handler: called for a software
 + * method (NO_OPERATION with a value) when no PGRAPH trap is delivered. */
++/* Optional, defined by a project: called right after the executor has written
++ * a semaphore release (the fence a title's D3D waits on), so a title thread
++ * asleep on the host for that fence can be woken instead of spinning. */
++__attribute__((weak)) void nv2a_pb_fence_written(void);
 +__attribute__((weak)) void nv2a_pb_software_method(uint32_t subch, uint32_t method,
 +                                                   uint32_t param);
  #define NV097_SET_FLIP_READ               0x0120
  #define NV097_SET_FLIP_WRITE              0x0124
  #define NV097_SET_FLIP_MODULO             0x0128
-@@ -383,6 +387,30 @@ static float reg_f(uint32_t method)
+@@ -383,6 +391,30 @@ static float reg_f(uint32_t method)
  static uint32_t s_sem_va;
  void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
  
@@ -361,7 +365,7 @@ index fa82d87..aa88b4e 100644
  /* Unhandled methods, ranked. The interesting output is not that something was
   * skipped but which things dominate, because that is the order to implement
   * them in. */
-@@ -777,6 +805,25 @@ static void surface_apply_clip(void)
+@@ -777,6 +809,25 @@ static void surface_apply_clip(void)
  
  /* ---- Render back end (nv2a_backend.h) ------------------------------- */
  
@@ -387,7 +391,7 @@ index fa82d87..aa88b4e 100644
  static const Nv2aBackend *s_backend;
  static void (*s_backend_present_sync)(void);
  
-@@ -898,6 +945,7 @@ static void surface_swizzle_update(void)
+@@ -898,6 +949,7 @@ static void surface_swizzle_update(void)
  
  static void clear_surface(uint32_t param)
  {
@@ -395,7 +399,7 @@ index fa82d87..aa88b4e 100644
      uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
      uint32_t bpp = surface_bpp();
      uint32_t y, x;
-@@ -3611,6 +3659,7 @@ static void xf_set_viewport(void)
+@@ -3611,6 +3663,7 @@ static void xf_set_viewport(void)
  
  static void raster_batch_program(void)
  {
@@ -403,7 +407,7 @@ index fa82d87..aa88b4e 100644
      uint32_t i, n = s_gpu.idx_count;
  
      if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
-@@ -3757,6 +3806,7 @@ static void raster_batch_program(void)
+@@ -3757,6 +3810,7 @@ static void raster_batch_program(void)
  
  static void raster_batch(void)
  {
@@ -411,7 +415,38 @@ index fa82d87..aa88b4e 100644
      uint32_t i;
      uint32_t before = s_gpu.tris_drawn;
      int textured = 0;
-@@ -4477,6 +4527,8 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+@@ -3914,7 +3968,10 @@ static void draw_primitive(void)
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
+     s_gpu.draws++;
+-    if ((s_gpu.draws % 200) == 0)
++    /* A progress line every 200 draws is 1,200 lines a second in gameplay
++     * (6,000 draws a frame): on Android each one is a pipe write and a
++     * logcat line on the log thread. Verbose only. */
++    if (exec_verbose() && (s_gpu.draws % 200) == 0)
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+     s_gpu.verts += s_gpu.idx_count;
+ 
+@@ -4465,7 +4522,7 @@ static int s_exec_inited;
+  * setup, the register file, and nv2a_vsh_constant_word. This does the last
+  * two, and leaves the word to the dispatcher (returns 0) until the setup has
+  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
+-int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
++static int const_fast_on(void)
+ {
+     static int on = -1;
+ 
+@@ -4473,13 +4530,55 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+         const char *e = getenv("RECOMP_PB_CONST_FAST");
+         on = !(e && e[0] == '0');
+     }
+-    if (!on || !s_exec_inited)
++    return on;
++}
++
++int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
++{
++    if (!const_fast_on() || !s_exec_inited)
          return 0;
      s_reg[(method & 0x1FFCu) / 4] = param;
      nv2a_vsh_constant_word(param);
@@ -420,7 +455,45 @@ index fa82d87..aa88b4e 100644
      return 1;
  }
  
-@@ -4492,6 +4544,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
++/* The GPU front end may take a whole run of constant words at once
++ * (nv2a_gl.c); without it they go to nv2a_gl_method one by one. */
++extern void nv2a_gl_constants(uint32_t method, const uint32_t *p, uint32_t n,
++                              int noninc) __attribute__((weak));
++
++/* SET_TRANSFORM_CONSTANT, a run of it: what nv2a_pb_exec_constant_word does
++ * per word, for the whole run, incrementing (0x0B80, 0x0B84, ...) or not --
++ * both store through the constant load pointer, which advances per word
++ * either way. A call per word through the dispatch was the largest single
++ * cost of the walk in skinned scenes (Burnout3-Recompiled-Mobile measured a
++ * third of its executor; MIT). 0: not taken, the words go one by one. */
++int nv2a_pb_exec_constants(uint32_t method, const uint32_t *p, uint32_t n,
++                           int noninc)
++{
++    uint32_t i;
++
++    if (method < 0x0B80u || method >= 0x0C00u || !n
++            || !const_fast_on() || !s_exec_inited)
++        return 0;
++    if (!noninc && method + 4u * (n - 1) >= 0x0C00u)
++        n = (0x0C00u - method) / 4u;            /* stop at the range's end */
++    for (i = 0; i < n; i++) {
++        s_reg[(noninc ? method : method + 4u * i) / 4] = p[i];
++        nv2a_vsh_constant_word(p[i]);
++    }
++    if (pb_gpu_frontend()) {
++        if (nv2a_gl_constants)
++            nv2a_gl_constants(method, p, n, noninc);
++        else
++            for (i = 0; i < n; i++)
++                nv2a_gl_method(noninc ? method : method + 4u * i, p[i]);
++    }
++    return (int)n;
++}
++
+ /* A run of one method's words, without the general dispatch: the indices and
+  * inline vertices of a draw, most of what a title sends. The same is done with
+  * each of them as below. 0: not such a method, nothing done. */
+@@ -4492,6 +4591,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
                  && method != NV097_INLINE_ARRAY))
          return 0;
      s_reg[method / 4] = p[n - 1];
@@ -435,7 +508,7 @@ index fa82d87..aa88b4e 100644
      if (!s_gpu.prim)
          return 1;
      switch (method) {
-@@ -4518,6 +4578,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4518,9 +4625,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
       * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
       * held 0xFF000000 at times, which put the write outside guest memory). */
@@ -444,7 +517,12 @@ index fa82d87..aa88b4e 100644
      if (subch == 0 && method == 0x1D70 && s_sem_va) {
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          *(volatile uint32_t *)(mem + s_sem_va) = param;
-@@ -4574,6 +4636,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
++        if (nv2a_pb_fence_written)
++            nv2a_pb_fence_written();
+         return;
+     }
+     if (!s_exec_inited) {
+@@ -4574,6 +4685,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                      param, 10);
      }
@@ -453,7 +531,7 @@ index fa82d87..aa88b4e 100644
      if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
          tex_stage_method(method, param);
          return;
-@@ -4602,7 +4666,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4602,7 +4715,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
       * enter it. So for a mirrored fence the latch carries the mirror's fence
       * bits and the marker's address, which is what a GPU that had consumed
       * everything would report. */
@@ -467,7 +545,7 @@ index fa82d87..aa88b4e 100644
          volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
  
          if (!r)
-@@ -4799,6 +4868,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4799,6 +4917,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * XDK 3925 needs it: its flips are queued by that handler. */
          if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
              xbox_Nv2aPgraphWaitAck(100);
@@ -476,7 +554,7 @@ index fa82d87..aa88b4e 100644
          if (!nv2a_pb_exec_flip_pacing()) {
              if (!imm_vertex_method(method, param))
                  note_unhandled(method, param);   /* as before the hold */
-@@ -4868,7 +4939,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4868,7 +4988,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
              draws_at_flip = s_gpu.draws;
          }
@@ -486,10 +564,36 @@ index fa82d87..aa88b4e 100644
              uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
                                                 : s_gpu.color_offset;
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
-index a339477..d999be0 100644
+index a339477..7d46164 100644
 --- a/src/kernel/nv2a_pb_scan.c
 +++ b/src/kernel/nv2a_pb_scan.c
-@@ -250,6 +250,7 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
+@@ -45,6 +45,8 @@ static uint32_t s_tot_calls;
+ extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+ extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+ extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
++extern int nv2a_pb_exec_constants(uint32_t method, const uint32_t *p, uint32_t n,
++                                  int noninc);
+ extern void nv2a_pb_exec_report(void);
+ 
+ /* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
+@@ -85,7 +87,15 @@ static uint16_t s_seen_slot[8][0x2000 / 4];
+ 
+ static void note(uint32_t subch, uint32_t method, uint32_t words)
+ {
+-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
++    uint16_t *slot;
++
++    /* The inventory is only ever printed under RECOMP_PB_SCAN
++     * (nv2a_pb_scan_report). Executing alone, counting every word for it was
++     * a table store per pushbuffer word on the render thread: 6,000 draws a
++     * frame in The Punisher's levels. */
++    if (s_scan_enabled <= 0)
++        return;
++    slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
+ 
+     if (*slot) {
+         s_seen[*slot - 1].count += words;
+@@ -250,6 +260,7 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
      return 1;
  }
  static uint32_t s_get = 0xFFFFFFFFu, s_ret;
@@ -497,7 +601,24 @@ index a339477..d999be0 100644
  static int      s_in_call;
  
  /* A method whose parameters the walk has not all reached: the header said
-@@ -376,6 +377,13 @@ void nv2a_pb_scan(uint32_t put_phys)
+@@ -295,6 +306,16 @@ static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint
+ {
+     uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
+ 
++    /* Transform constants go as a run, incrementing or not
++     * (nv2a_pb_exec_constants); it may take fewer than n. */
++    if (s_exec_enabled && !subch && n >= 2 && method >= 0x0B80u && method < 0x0C00u) {
++        int k = nv2a_pb_exec_constants(method, p, n, noninc);
++        if (k > 0) {
++            note(subch, method, (uint32_t)k);
++            return (uint32_t)k;
++        }
++        return 0;
++    }
+     if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
+         return 0;
+     note(subch, method, n);
+@@ -376,6 +397,13 @@ void nv2a_pb_scan(uint32_t put_phys)
              xbox_Nv2aAckBusyBits();
  
          if (s_get >= PB_RAM_BYTES) {
@@ -511,7 +632,7 @@ index a339477..d999be0 100644
              s_get = put, s_pend_left = 0;
              break;
          }
-@@ -385,6 +393,10 @@ void nv2a_pb_scan(uint32_t put_phys)
+@@ -385,6 +413,10 @@ void nv2a_pb_scan(uint32_t put_phys)
          s_hist_n++;
  
          if (++words > 0x400000u || unknown > 64) {
@@ -522,7 +643,7 @@ index a339477..d999be0 100644
              s_get = put, s_pend_left = 0;                      /* lost sync, or runaway */
              break;
          }
-@@ -413,6 +425,10 @@ void nv2a_pb_scan(uint32_t put_phys)
+@@ -413,6 +445,10 @@ void nv2a_pb_scan(uint32_t put_phys)
                  /* One level only: the hardware raises a CALL error and stops
                   * the pusher. Taking it would overwrite the return address
                   * and send the first RETURN to the wrong place. */
@@ -659,7 +780,7 @@ index 0b2d723..abaa053 100644
  /* A run that recurses produces trace lines without limit, and the useful
   * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..a79b84b 100644
+index 36739a1..7a6ec2c 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -274,6 +274,24 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
@@ -687,7 +808,44 @@ index 36739a1..a79b84b 100644
  /* Map a view of `mapping` at a fixed host address. On Windows, inside the
   * reserved window, the view replaces the placeholder there. Elsewhere this is
   * the MapViewOfFileEx call it always was. */
-@@ -1976,7 +1994,19 @@ uint32_t g_xbox_code_hi = 0;
+@@ -1924,7 +1942,35 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
+-        Sleep(0);  /* yield; the waiter is spinning on another core */
++        /* Yield while there is work; nap once there has been none for a
++         * while. Sleep(0) alone kept this thread on a core at 100% whenever
++         * the title submitted nothing -- on a phone, most of a big core
++         * spent on clock reads and sched_yield, and heat the GPU thread then
++         * pays for. "Work" is PUT moving or a flip being held; a kick after
++         * an idle stretch is seen within one nap. RECOMP_ACK_IDLE_US sets
++         * the nap (default 200 us), 0 keeps the old spin. */
++        {
++            static long nap_us = -1;
++            static uint32_t seen_put;
++            static uint64_t busy_ns;
++            uint64_t now_ns = xbox_HostNowNs();
++            uint32_t put_now = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
++
++            if (nap_us < 0) {
++                const char *e = getenv("RECOMP_ACK_IDLE_US");
++                nap_us = e ? atol(e) : 200;
++                if (nap_us < 0) nap_us = 0;
++                if (nap_us > 2000) nap_us = 2000;
++            }
++            if (put_now != seen_put || flip_held) {
++                seen_put = put_now;
++                busy_ns = now_ns;
++            }
++            if (nap_us && now_ns - busy_ns > 2000000u)   /* idle for 2 ms */
++                usleep((useconds_t)nap_us);
++            else
++                Sleep(0);  /* yield; the waiter is spinning on another core */
++        }
+     }
+     return 0;
+ }
+@@ -1976,7 +2022,19 @@ uint32_t g_xbox_code_hi = 0;
  /* Global registers for recompiled code (via recomp_types.h) */
  /* Each guest thread's TIB. The first thread uses the one the loader built;
   * a spawned thread gets its own from xbox_AllocThreadTib(). */
@@ -707,7 +865,7 @@ index 36739a1..a79b84b 100644
  
  /* The shape of the TLS block the loader built, so a new thread can be
   * given one just like it: where the initialised image data starts, how
-@@ -1984,8 +2014,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+@@ -1984,8 +2042,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
   * at is. Zero total means the image had no TLS directory. */
  static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
  
@@ -718,7 +876,7 @@ index 36739a1..a79b84b 100644
  
  #ifdef RECOMP_ABI_CHECK
  /* Report a lifted function that returned without restoring ebx/esi/edi.
-@@ -2047,9 +2079,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+@@ -2047,9 +2107,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
  #endif
  
  /* SEH frame pointer bridge (see recomp_types.h for explanation) */
@@ -730,7 +888,7 @@ index 36739a1..a79b84b 100644
  
  /* Set once at startup. The generated code reads it at the ret of every
   * --force-return function, so it has to be cheap and it has to default to
-@@ -2058,6 +2092,7 @@ RECOMP_TLS int g_fp_top = 0;
+@@ -2058,6 +2120,7 @@ RECOMP_TLS int g_fp_top = 0;
  int g_force_return = 0;
  /* x87 control and status. The reset default masks every exception and
   * rounds to nearest, which is what the CRT expects before _control87. */
@@ -738,7 +896,7 @@ index 36739a1..a79b84b 100644
  RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
  RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
  RECOMP_TLS int g_fp_cmp = 0;
-@@ -2066,6 +2101,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+@@ -2066,6 +2129,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
  /* Defined below, with the other guest registers. */
  extern RECOMP_TLS uint32_t g_ebp;
  extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
@@ -746,7 +904,7 @@ index 36739a1..a79b84b 100644
  
  /* ---- non-local jumps ---------------------------------------------------
   *
-@@ -2769,13 +2805,17 @@ void xbox_WatchdogStart(void)
+@@ -2769,13 +2833,17 @@ void xbox_WatchdogStart(void)
  }
  
  /* SSE. 128 bits of architectural state, per-thread like the rest. */
@@ -764,7 +922,7 @@ index 36739a1..a79b84b 100644
  
  /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
   * ABI's resting state and what almost every one of them does -- so this is
-@@ -2784,10 +2824,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
+@@ -2784,10 +2852,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
   * `std; repne scasb`, and memmove goes backwards when its regions overlap the
   * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
   * in different lifted bodies of the same guest routine. */
@@ -779,7 +937,7 @@ index 36739a1..a79b84b 100644
  
  /* ICALL trace ring buffer */
  volatile uint32_t g_icall_trace[16] = {0};
-@@ -2907,7 +2951,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2907,7 +2979,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
           * instead. Each fixed window is carved out of the span as it is
           * mapped, and guest_vmem's range is handed over just before
           * guest_vmem_init. Off by default; the stock span is unchanged. */
@@ -788,6 +946,32 @@ index 36739a1..a79b84b 100644
              g_span_size = (size_t)1 << 32;
              g_span_whole_window = 1;
          }
+@@ -4384,7 +4456,15 @@ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
+                                                /* 1 = page belongs to a block */
+ static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
+ static uint32_t g_contig_pages_in_use;
+-static uint32_t g_contig_high = CONTIG_PAGE;   /* high-water mark, bytes */
++/* High-water mark, bytes. On a cache line of its own: the GPU front end reads
++ * it for every address it resolves (millions a second, on the render
++ * thread), while the guest writes the allocator's lock and counters next to
++ * it on every allocation, query and free; sharing their line, each of those
++ * writes cost the render thread a cache miss. Written under contig_lock,
++ * read without it: a 32-bit store that only grows. */
++static struct { uint32_t v; uint8_t pad[60]; } g_contig_high_line
++    __attribute__((aligned(64))) = { CONTIG_PAGE, { 0 } };
++#define g_contig_high (g_contig_high_line.v)
+ static uint32_t g_contig_first_free = 1;       /* no free page below this */
+ static uint32_t g_contig_allocs, g_contig_frees;
+ static uint32_t g_contig_peak_pages;
+@@ -4656,7 +4736,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+  * Never decreases, so a freed-and-reused texture stays addressable. */
+ uint32_t xbox_ContiguousAllocatedBytes(void)
+ {
+-    return g_contig_high;
++    return __atomic_load_n(&g_contig_high, __ATOMIC_RELAXED);
+ }
+ 
+ /* The in-use map, one byte per 4 KB page of the window: for a device model
 diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
 index 60f52db..3154bf8 100644
 --- a/src/kernel/xbox_memory_layout.h
@@ -1350,7 +1534,7 @@ index deeb2c2..e02c90b 100644
      explicit_bzero(ptr, cnt);
  #endif
 diff --git a/src/usb/ohci.c b/src/usb/ohci.c
-index 94c6b17..c4b4807 100644
+index 94c6b17..cb7d0c9 100644
 --- a/src/usb/ohci.c
 +++ b/src/usb/ohci.c
 @@ -59,9 +59,13 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
@@ -1367,6 +1551,225 @@ index 94c6b17..c4b4807 100644
  extern uint32_t xbox_AllocThreadTib(void);
  
  /* The vector XPP takes for USB0. HalGetInterruptVector(1) returns 1 here, and
+@@ -198,6 +202,28 @@ static uint32_t *reg_of(OhciController *hc, uint32_t off)
+ 
+ /* ---- register semantics ------------------------------------------------ */
+ 
++/* The interrupt and command registers are written from two threads: the
++ * title's (its driver's register writes arrive through the MMIO trap, on
++ * whichever guest thread or DPC made them) and the controller thread below.
++ * Plain "reg |= bit" / "reg &= ~bits" on both sides loses updates: the
++ * driver acknowledging StartOfFrame (HcInterruptStatus &= ~SF, which its
++ * endpoint-abort path does every time a transfer is cancelled) could write
++ * back a value read just before the controller set WritebackDoneHead. WDH
++ * was gone while HccaDoneHead held a done queue; the next pass saw "no
++ * acknowledgement owed", built a new queue and wrote it over the first, and
++ * the transfers on the first never completed. In The Punisher that was a
++ * rumble SET_REPORT: XInputSetState's status stayed ERROR_IO_PENDING and the
++ * title waited on it for ever (a freeze on pausing). So: atomic bit ops. */
++static uint32_t reg_or(uint32_t *r, uint32_t bits)
++{
++    return __atomic_fetch_or(r, bits, __ATOMIC_SEQ_CST);
++}
++
++static uint32_t reg_andnot(uint32_t *r, uint32_t bits)
++{
++    return __atomic_fetch_and(r, ~bits, __ATOMIC_SEQ_CST);
++}
++
+ static uint64_t ohci_read(void *dev, uint32_t off, int size)
+ {
+     OhciController *hc = (OhciController *)dev;
+@@ -261,9 +287,9 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+          * a driver polls for exactly that. Leaving it set is a hang, and it
+          * is the first thing a driver does, so it would be the only thing
+          * anyone ever saw of this file. */
+-        *r |= v;
++        reg_or(r, v);
+         if (*r & CS_HCR) {
+-            *r &= ~CS_HCR;
++            reg_andnot(r, CS_HCR);
+             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
+             hc->reg[HcInterruptStatus / 4] = 0;
+             hc->reg[HcInterruptEnable / 4] = 0;
+@@ -286,16 +312,19 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+                 wr32(hcca + HCCA_DONE_HEAD, 0);
+             hc->reg[HcDoneHead / 4] = 0;
+         }
+-        *r &= ~v;                       /* write 1 to clear                 */
++        /* The head is zeroed above while WDH is still set -- the controller
++         * thread publishes only once it reads WDH clear -- and only then is
++         * the bit dropped. */
++        reg_andnot(r, v);               /* write 1 to clear                 */
+         hc->ack_seq++;
+         return;
+ 
+     case HcInterruptEnable:
+-        hc->reg[HcInterruptEnable / 4] |= v;
++        reg_or(&hc->reg[HcInterruptEnable / 4], v);
+         return;
+ 
+     case HcInterruptDisable:
+-        hc->reg[HcInterruptEnable / 4] &= ~v;
++        reg_andnot(&hc->reg[HcInterruptEnable / 4], v);
+         return;
+ 
+     case HcFmNumber:
+@@ -357,7 +386,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+             if (*ps & PORT_CCS)
+                 *ps |= PORT_PES;
+             *ps |= PORT_PRSC;
+-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
+         }
+         return;
+     }
+@@ -776,10 +805,30 @@ static void ohci_publish_done(OhciController *hc, uint32_t done_head)
+ {
+     uint32_t hcca = hc->reg[HcHCCA / 4];
+ 
++    /* A queue published earlier and not yet acknowledged (HcDoneHead is
++     * zeroed by the acknowledgement) must never be written over: put it
++     * behind the new one instead. With the register updates atomic this
++     * should not happen; if it does, nothing is lost and it says so. */
++    {
++        uint32_t old = hc->reg[HcDoneHead / 4], t = done_head;
++        int guard = 0;
++        if (old && old != done_head) {
++            static unsigned said;
++            while ((rd32(t + 8) & ED_PTR_MASK) && ++guard < 256)
++                t = rd32(t + 8) & ED_PTR_MASK;
++            if (t != old && guard < 256)
++                wr32(t + 8, old);
++            if (said++ < 8) {
++                fprintf(stderr, "  [OHCI%d] done queue %08X was still unacknowledged; "
++                                "kept behind %08X\n", hc->index, old, done_head);
++                fflush(stderr);
++            }
++        }
++    }
+     if (hcca)
+         wr32(hcca + HCCA_DONE_HEAD, done_head);
+     hc->reg[HcDoneHead / 4] = done_head;
+-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
++    reg_or(&hc->reg[HcInterruptStatus / 4], INTR_WDH);
+ }
+ 
+ /* Both runners add to the caller's done queue rather than publishing their
+@@ -979,7 +1028,7 @@ static void ohci_raise(OhciController *hc, uint32_t source)
+     uint32_t enable = hc->reg[HcInterruptEnable / 4];
+     int claimed;
+ 
+-    hc->reg[HcInterruptStatus / 4] |= source;
++    reg_or(&hc->reg[HcInterruptStatus / 4], source);
+ 
+     if (!(enable & INTR_MIE) || !(enable & source))
+         return;
+@@ -1127,7 +1176,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+             unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
+             if (port >= s_ndp) port = s_ndp - 1u;
+             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
+             plugged = 1;
+             s_plugged_pads = 1;
+             first_port = port;
+@@ -1145,7 +1194,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+             if (++settle > 50) {                 /* ~1 s after the last */
+                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
+                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                reg_or(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
+                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
+                         s_plugged_pads + 1, port + 1, 10);
+                 fflush(stderr);
+@@ -1177,7 +1226,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+              * controller zeroes, so a dword write is what hardware does. */
+             if (hcca)
+                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
+-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
++            reg_or(&hc->reg[HcInterruptStatus / 4], INTR_SF);
+         }
+ 
+         /* Be the bus master. ControlListEnable in HcControl says the driver
+@@ -1219,13 +1268,13 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+          && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
+             if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
+                               &pass_done))
+-                hc->reg[HcCommandStatus / 4] &= ~0x04u;   /* BLF consumed */
++                reg_andnot(&hc->reg[HcCommandStatus / 4], 0x04u);   /* BLF consumed */
+         }
+ 
+         if ((control & 0x10u)
+          && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
+             if (ohci_run_control_list(hc, &pass_done))
+-                hc->reg[HcCommandStatus / 4] &= ~0x02u;   /* CLF consumed */
++                reg_andnot(&hc->reg[HcCommandStatus / 4], 0x02u);   /* CLF consumed */
+         }
+ 
+         /* One done queue per pass, covering all three lists.
+@@ -1516,6 +1565,48 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
+ #endif
+ }
+ 
++/* The whole transfer state of the controller with a device on it, for a
++ * title (or a project's hook) that finds a transfer overdue: registers, the
++ * done queue, every control endpoint with the descriptors still queued on
++ * it, and the interrupt endpoints. Reads only. */
++void xbox_OhciDebugDump(const char *why)
++{
++    OhciController *hc = &s_hc[s_device_hc];
++    uint32_t hcca, ed;
++    int n, slot;
++
++    if (!s_enabled)
++        return;
++    hcca = hc->reg[HcHCCA / 4];
++    fprintf(stderr, "  [OHCI%d] dump (%s): ctl=%08X cmd=%08X ists=%08X ien=%08X "
++            "donehead=%08X hcca.done=%08X frame=%04X irql-depth=%d acks=%u\n",
++            hc->index, why ? why : "", hc->reg[HcControl / 4],
++            hc->reg[HcCommandStatus / 4], hc->reg[HcInterruptStatus / 4],
++            hc->reg[HcInterruptEnable / 4], hc->reg[HcDoneHead / 4],
++            hcca ? rd32(hcca + HCCA_DONE_HEAD) : 0, hc->reg[HcFmNumber / 4],
++            xbox_IrqlRaisedCount(), hc->ack_seq);
++    ed = hc->reg[HcControlHeadED / 4] & ED_PTR_MASK;
++    for (n = 0; ed && guest_ok(ed, 16) && n < 6; n++, ed = rd32(ed + 12) & ED_PTR_MASK) {
++        uint32_t td = rd32(ed + 8) & ED_PTR_MASK, tail = rd32(ed + 4) & ED_PTR_MASK;
++        int k;
++        fprintf(stderr, "  [OHCI%d]   control ED %08X info=%08X head=%08X tail=%08X\n",
++                hc->index, ed, rd32(ed), rd32(ed + 8), rd32(ed + 4));
++        for (k = 0; td && td != tail && guest_ok(td, 16) && k < 8;
++             k++, td = rd32(td + 8) & ED_PTR_MASK)
++            fprintf(stderr, "  [OHCI%d]     TD %08X info=%08X cbp=%08X next=%08X be=%08X\n",
++                    hc->index, td, rd32(td), rd32(td + 4), rd32(td + 8), rd32(td + 12));
++    }
++    for (slot = 0; hcca && slot < 32; slot += 8) {
++        ed = rd32(hcca + (uint32_t)slot * 4u) & ED_PTR_MASK;
++        for (n = 0; ed && guest_ok(ed, 16) && n < 6; n++, ed = rd32(ed + 12) & ED_PTR_MASK)
++            if (rd32(ed) & 0x7FFu)
++                fprintf(stderr, "  [OHCI%d]   periodic[%d] ED %08X info=%08X head=%08X "
++                        "tail=%08X\n", hc->index, slot, ed, rd32(ed), rd32(ed + 8),
++                        rd32(ed + 4));
++    }
++    fflush(stderr);
++}
++
+ void xbox_OhciReport(void)
+ {
+     int i;
+diff --git a/src/usb/ohci.h b/src/usb/ohci.h
+index 8aa0b35..81ef5bc 100644
+--- a/src/usb/ohci.h
++++ b/src/usb/ohci.h
+@@ -52,4 +52,8 @@ int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
+ /* Report counts at exit, so a run says whether the driver ever looked. */
+ void xbox_OhciReport(void);
+ 
++/* Print the controller's transfer state (registers, done queue, endpoints and
++ * their queued descriptors), tagged with `why`. For a transfer found overdue. */
++void xbox_OhciDebugDump(const char *why);
++
+ #endif /* XBOX_OHCI_H */
 diff --git a/tools/recomp/test_flag_join_backedge.py b/tools/recomp/test_flag_join_backedge.py
 index a205bc2..8a50ca9 100644
 --- a/tools/recomp/test_flag_join_backedge.py

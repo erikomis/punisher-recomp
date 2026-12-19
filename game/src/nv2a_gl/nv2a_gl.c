@@ -12026,6 +12026,8 @@ static void gl_begin_end(uint32_t param)
 }
 
 static void gl_method_body(uint32_t method, uint32_t param);
+static uint8_t g_direct[0x2000 / 4];
+static int g_direct_on = -1;
 
 /*
  * The way in for every method.
@@ -12104,6 +12106,10 @@ static __attribute__((noinline)) void gl_method_body(uint32_t method, uint32_t p
         S.const_attr[4][0] = S.const_attr[4][1] = S.const_attr[4][2] = 1.0f;
         memcpy(S.const_set, S.const_attr, sizeof S.const_set);
     }
+
+    /* A method that once went through every range test below to the switch
+     * goes straight there from now on (g_direct, learned at the switch). */
+    if (method < 0x2000u && g_direct[method >> 2]) goto direct;
 
     /* Ranged methods first: they are the ones a title spends its bandwidth on. */
     /* Both of these arrive as a run of dwords, and which component each dword
@@ -12511,6 +12517,16 @@ static __attribute__((noinline)) void gl_method_body(uint32_t method, uint32_t p
         return;
     }
 
+direct:
+    /* Every test above ends in a return, so a method that got here will get
+     * here again: remembered, except the per-vertex ranges imm_method and
+     * the inline log look at. RECOMP_GL_DIRECT=0: never remembered. */
+    if (method < 0x2000u && g_direct_on
+        && !((method >= 0x1500 && method < 0x1700) || (method >= 0x1880 && method < 0x1B00))) {
+        if (g_direct_on < 0) { const char *v = getenv("RECOMP_GL_DIRECT");
+                               g_direct_on = (v && *v == '0') ? 0 : 1; }
+        if (g_direct_on) g_direct[method >> 2] = 1;
+    }
     switch (method) {
     case M_SET_SURFACE_CLIP_H:
         S.clip_x = param & 0xFFFF; S.clip_w = (param >> 16) & 0xFFFF; break;

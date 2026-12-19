@@ -60,19 +60,27 @@ extern MCPXAPUState *g_apu_state;
 
 /* ── Crash report ─────────────────────────────────────────────────────── */
 
-static volatile sig_atomic_t s_in_crash;
+static volatile int s_in_crash;
 
 static void crash_handler(int sig, siginfo_t *si, void *ucv)
 {
     uintptr_t fault = (uintptr_t)si->si_addr;
 
-    /* Trapped hardware registers (APU, AC'97, USB OHCI) resume the thread. */
-    if (!s_in_crash && xbox_PosixMmioFault(ucv, fault))
+    static __thread int reporting;
+
+    /* Trapped hardware registers (APU, AC'97, USB OHCI) resume the thread --
+     * also while another thread is writing its crash report below. (They
+     * used to be refused then, and the first such trap on any other thread,
+     * a few per audio frame, ended the process with _exit before the report
+     * had got past its first line: the crash never said where it was.) */
+    if (xbox_PosixMmioFault(ucv, fault))
         return;
 
-    if (s_in_crash)
+    if (reporting)                      /* the report itself faulted */
         _exit(128 + sig);
-    s_in_crash = 1;
+    if (__atomic_exchange_n(&s_in_crash, 1, __ATOMIC_SEQ_CST))
+        for (;;) pause();               /* a second thread: let the first finish */
+    reporting = 1;
 
     fprintf(stderr, "\n[CRASH] signal %d at host addr %p (guest VA 0x%08X)\n",
             sig, (void *)fault,
@@ -228,12 +236,24 @@ static void *kick_watchdog(void *arg)
         if (wp == seen_wp && put == seen_put && get == seen_get &&
             cnt == seen_cnt && sem == seen_sem) {
             if (++quiet == 3000 && reports++ < 6)
+            {
+                /* Whether the title sits in D3D's fence wait (recomp_manual.c):
+                 * "not in BlockOnTime" with an idle, consistent pushbuffer
+                 * means the freeze is somewhere other than D3D. */
+                extern volatile uint32_t g_d3d_block_depth, g_d3d_block_fence;
+                char where[48];
+                if (g_d3d_block_depth)
+                    snprintf(where, sizeof where, "in BlockOnTime(fence %X)",
+                             g_d3d_block_fence);
+                else
+                    snprintf(where, sizeof where, "not in BlockOnTime");
                 fprintf(stderr, "[KICK] watchdog: no pushbuffer activity for 3 s: "
                         "wp %08X PUT %08X GET %08X fence %X sem %X latch %08X "
-                        "busy-event state %u waited %d\n", wp, put, get, cnt - 2,
-                        sem, latch,
+                        "busy-event state %u waited %d, title %s\n", wp, put, get,
+                        cnt - 2, sem, latch,
                         *(volatile uint32_t *)(mem + dev + PUNISHER_D3D_BUSY_EVENT + 4),
-                        waited);
+                        waited, where);
+            }
         } else {
             seen_wp = wp; seen_put = put; seen_get = get;
             seen_cnt = cnt; seen_sem = sem;
@@ -552,6 +572,13 @@ int main(int argc, char **argv)
     setenv("RECOMP_VBLANK", "paced", 0);
     setenv("RECOMP_TITLE_KEVENTS", "1", 0);
     setenv("RECOMP_GUEST_LOCK", "1", 0);
+    /* The one-CPU DISPATCH gate. XAPI raises to DISPATCH_LEVEL around its
+     * USB request queues to keep its own DPC out, and without the gate the
+     * DPC runs on the timer thread beside that code: a rumble request
+     * (XInputSetState) was lost between the two, its status stayed
+     * ERROR_IO_PENDING and the title, which spins on that status when the
+     * pause menu opens, hung there. */
+    setenv("RECOMP_DISPATCH_GATE", "1", 0);
     setenv("RECOMP_CONTIG_AVOID_IMAGE", "1", 0);
     setenv("RECOMP_USB", "1", 0);          /* emulated USB host ...        */
     setenv("RECOMP_USB_PADS", "1", 0);     /* ... with one pad on port 0   */

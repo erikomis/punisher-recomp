@@ -148,14 +148,35 @@ mod_list() {
         echo "${d%/}"
     done | LC_ALL=C sort
 }
+# Mods are other people's files, so only real folders and real files are
+# taken from them: a symlink inside a mod could point anywhere on the Mac,
+# and following one -- or a folder a symlink stands in for -- would have the
+# overlay link or create things outside $DATA/cache/gamedir. Names are read
+# NUL-separated, so no file name can split into two paths.
+inside_overlay() {    # inside_overlay <path>: no part of it below <into> is a symlink
+    local into="$1" rel="$2" part=""
+    local IFS=/
+    for seg in $rel; do
+        [ -z "$seg" ] || [ "$seg" = . ] && continue
+        [ "$seg" = .. ] && return 1
+        part="$part/$seg"
+        [ -L "$into$part" ] && return 1
+    done
+    return 0
+}
 link_tree() {         # link_tree <from> <into>: mirror folders, link files
     local from="$1" into="$2" rel
-    (cd "$from" && find . -type d) | while IFS= read -r rel; do
+    (cd "$from" && find . -type d -print0) | while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        inside_overlay "$into" "$rel" || { echo "[MODS] skipped $from/$rel (a link in the way)" >&2; continue; }
         mkdir -p "$into/$rel"
     done
-    (cd "$from" && find . \( -type f -o -type l \) ! -name '.DS_Store') | while IFS= read -r rel; do
-        case "$(echo "$rel" | tr '[:upper:]' '[:lower:]')" in ./default.xbe) continue ;; esac
-        ln -sfn "$from/${rel#./}" "$into/${rel#./}"
+    (cd "$from" && find . -type f ! -name '.DS_Store' -print0) | while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        case "$(printf '%s' "$rel" | tr '[:upper:]' '[:lower:]')" in default.xbe) continue ;; esac
+        inside_overlay "$into" "$(dirname "$rel")" || { echo "[MODS] skipped $from/$rel (a link in the way)" >&2; continue; }
+        [ -d "$into/$rel" ] && [ ! -L "$into/$rel" ] && { echo "[MODS] skipped $from/$rel (a folder there)" >&2; continue; }
+        ln -sfn "$from/$rel" "$into/$rel"
     done
 }
 game_dir_with_mods() {    # game_dir_with_mods <base dir> <copy whole base?>
@@ -288,7 +309,12 @@ prepare() {
     check_copy
 
     # default.xbe and its title ID, before anything is installed.
-    local tmp="${TMPDIR:-/tmp}/punisher-prepare.$$"; mkdir -p "$tmp"
+    # A fresh private folder (0700, random name, refused if it exists), so
+    # nothing planted under a guessable name in /tmp is written through.
+    tmp=""
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/punisher-prepare.XXXXXX")" \
+        || fail 46 "Couldn't make a temporary folder. Check the free space and try again."
+    trap 'rm -rf "$LOCK" "$tmp"' EXIT
     local xbe="$tmp/default.xbe"
     if [ "$KIND" = folder ]; then
         cp "$GAME/default.xbe" "$xbe"

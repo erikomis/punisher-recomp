@@ -228,7 +228,7 @@ int punisher_host_window_main(int (*guest_main)(void));
 int punisher_host_window_main(int (*guest_main)(void))
 {
     const char *e;
-    int scale = 2, quit = 0, done = 0, w = 0, h = 0;
+    int scale = 2, quit = 0, done = 0, w = 0, h = 0, ww, wh;
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
 
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -242,6 +242,13 @@ int punisher_host_window_main(int (*guest_main)(void))
     if ((e = getenv("RECOMP_FULLSCREEN")) && *e && *e != '0')
         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
+    /* The window opens in the picture's shape: 4:3, or 16:9 when the
+     * widescreen picture is on (main.c turns PUNISHER_WIDESCREEN into this). */
+    wh = 480 * scale;
+    ww = 640 * scale;
+    if ((e = getenv("RECOMP_WIDESCREEN")) && *e && *e != '0')
+        ww = wh * 16 / 9;
+
     punisher_controllers_hints();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[WINDOW] SDL video unavailable (%s); running headless\n",
@@ -249,7 +256,7 @@ int punisher_host_window_main(int (*guest_main)(void))
         return guest_main();
     }
     s_win = SDL_CreateWindow("The Punisher", SDL_WINDOWPOS_CENTERED,
-                             SDL_WINDOWPOS_CENTERED, 640 * scale, 480 * scale, flags);
+                             SDL_WINDOWPOS_CENTERED, ww, wh, flags);
     if (!s_win) {
         fprintf(stderr, "[WINDOW] no Vulkan window (%s); running headless\n", SDL_GetError());
         return guest_main();
@@ -257,7 +264,7 @@ int punisher_host_window_main(int (*guest_main)(void))
     SDL_Vulkan_GetDrawableSize(s_win, &w, &h);
     note_refresh();
     fprintf(stderr, "[WINDOW] Vulkan window %dx%d (drawable %dx%d, %d Hz)\n",
-            640 * scale, 480 * scale, w, h, s_refresh_hz);
+            ww, wh, w, h, s_refresh_hz);
 
     s_guest_done_event = SDL_RegisterEvents(1);
     s_guest_main = guest_main;

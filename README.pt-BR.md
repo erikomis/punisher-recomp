@@ -176,6 +176,7 @@ No Android o jogo também sai da lista de apps recentes.
 | `PUNISHER_RES` | `1080p` | Resolução interna: `480p`, `720p`, `1080p`, `1440p`, `4k` ou um multiplicador como `x3`. O jogo desenha 640×480, e a GPU renderiza num múltiplo inteiro disso. |
 | `PUNISHER_MSAA` | `4` | Amostras de MSAA: 1, 2, 4 ou 8. |
 | `PUNISHER_SMAA` | `0` | `1` liga o SMAA. |
+| `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais (experimental). |
 | `RECOMP_GL_ANISO` | `16` | Nível do filtro anisotrópico. |
 | `PUNISHER_WINDOW_SCALE` | | Tamanho da janela, em múltiplos de 640×480. |
 | `PUNISHER_CONTROLLER_DB` | | Mapeamentos extras de controle para o SDL (formato gamecontrollerdb.txt). |

@@ -176,6 +176,7 @@ game also leaves the recents list.
 | `PUNISHER_RES` | `1080p` | Internal resolution: `480p`, `720p`, `1080p`, `1440p`, `4k`, or a multiplier such as `x3`. The game draws 640×480 and the GPU renders it at a whole multiple of that. |
 | `PUNISHER_MSAA` | `4` | MSAA sample count: 1, 2, 4 or 8. |
 | `PUNISHER_SMAA` | `0` | `1` turns SMAA on. |
+| `PUNISHER_WIDESCREEN` | `0` | `1` widens the picture to 16:9, with no black bars at the sides (experimental). |
 | `RECOMP_GL_ANISO` | `16` | Anisotropic filtering level. |
 | `PUNISHER_WINDOW_SCALE` | | Window size as a multiple of 640×480. |
 | `PUNISHER_CONTROLLER_DB` | | Extra SDL controller mappings (gamecontrollerdb.txt format). |

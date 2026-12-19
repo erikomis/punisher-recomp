@@ -661,6 +661,14 @@ int main(int argc, char **argv)
      * read: a level streaming its packs wrote ~1 MB/min of log. Failed
      * opens still print. Set RECOMP_FILE_TRACE=1 for the full trace. */
     setenv("RECOMP_FILE_TRACE", "0", 0);
+    /* PUNISHER_WIDESCREEN=0/1, the name the hosts and env.txt use, is the
+     * front-end's RECOMP_WIDESCREEN (which wins when both are set). Without
+     * this only RECOMP_WIDESCREEN was read, outside the launcher's script. */
+    {
+        const char *w = getenv("PUNISHER_WIDESCREEN");
+        if (w && *w)
+            setenv("RECOMP_WIDESCREEN", w, 0);
+    }
 
     /* PUNISHER_RES: internal resolution, by the height it reaches at least
      * -- 480p, 720p, 1080p, 1440p, 4k (2160p), or a plain multiplier "x3".

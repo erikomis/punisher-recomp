@@ -1,0 +1,197 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "The Punisher",
+  "repo": "erikomis/punisher-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own The Punisher for the original Xbox, the USA release (title ID 54510018): its disc image (.iso, XISO or a full dump), or a folder with the disc's files and default.xbe in it. Other regions haven't been tried.",
+      "help": "The game reads its data straight from your disc image while it plays, so keep it where it is.",
+      "formats": [{ "type": "file", "extensions": ["iso", "xiso"] }, { "type": "folder" }],
+      "check": { "file": "default.xbe", "xdvdfs": "default.xbe" },
+      "dumps": [
+        { "name": "USA (XISO)", "size": 2928345088, "crc32": "aa137fac" }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["punisher.sh"],
+    "args": ["--prepare", "--game", "{input:game}"],
+    "label": "Building the game for your Mac from your disc (the first time takes 10 to 30 minutes and about 4 GB; macOS may ask once to install Apple's Command Line Tools, and CMake, SDL2, OpenSSL and Python 3.12 are installed with Homebrew)",
+    "done": ["{install}/game/build/punisher_recomp", "{install}/game/build/.punisher-build"]
+  },
+  "start": {
+    "program": ["punisher.sh"],
+    "args": ["--play", "--game", "{input:game}"]
+  },
+  "system": {
+    "macos": { "version": "13" },
+    "minimum": { "os": "macOS 13 on a Mac with Apple silicon", "storage": "4 GB for the build, plus your disc image" },
+    "notes": "Built on your Mac from your own disc the first time (Apple's Command Line Tools and Homebrew are needed). Runs at 60 fps at 1080p on an M4 Pro."
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }],
+      "new": {
+        "resolution": "1080p",
+        "fullscreen": "0",
+        "window_scale": "2",
+        "vsync": "1",
+        "msaa": "4",
+        "smaa": "0",
+        "aniso": "16",
+        "widescreen": "0",
+        "mute": "0"
+      }
+    }
+  ],
+  "groups": [{ "id": "Display" }, { "id": "Picture" }, { "id": "Sound" }],
+  "settings": [
+    {
+      "id": "window_mode",
+      "label": "Window",
+      "group": "Display",
+      "help": "Full screen covers the screen in its own Space. Big Picture mode starts full screen unless you pick Windowed here.",
+      "choices": [
+        { "label": "Windowed", "set": { "fullscreen": "0" } },
+        { "label": "Full screen", "set": { "fullscreen": "1" } }
+      ],
+      "defaults": { "fullscreen": "0" }
+    },
+    {
+      "id": "window_size",
+      "label": "Window size",
+      "group": "Display",
+      "help": "The size the game's window opens at. The game's picture is 4:3.",
+      "choices": [
+        { "label": "640 x 480", "set": { "window_scale": "1" } },
+        { "label": "1280 x 960", "set": { "window_scale": "2" } },
+        { "label": "1920 x 1440", "set": { "window_scale": "3" } },
+        { "label": "2560 x 1920", "set": { "window_scale": "4" } }
+      ],
+      "defaults": { "window_scale": "2", "fullscreen": "0" },
+      "when": { "fullscreen": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "On waits for the screen's refresh: no tearing.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Picture",
+      "help": "What the game draws at. 480p is the Xbox's own; higher is sharper and needs a faster Mac.",
+      "choices": [
+        { "label": "480p (Xbox)", "set": { "resolution": "480p" } },
+        { "label": "720p", "set": { "resolution": "720p" } },
+        { "label": "1080p", "set": { "resolution": "1080p" } },
+        { "label": "1440p", "set": { "resolution": "1440p" } },
+        { "label": "4K", "set": { "resolution": "4k" } }
+      ],
+      "defaults": { "resolution": "1080p" }
+    },
+    {
+      "id": "msaa",
+      "label": "Anti-aliasing (MSAA)",
+      "group": "Picture",
+      "help": "Smooths jagged edges. 4x is a good balance; 8x costs more on big resolutions.",
+      "choices": [
+        { "label": "Off", "set": { "msaa": "1" } },
+        { "label": "2x", "set": { "msaa": "2" } },
+        { "label": "4x", "set": { "msaa": "4" } },
+        { "label": "8x", "set": { "msaa": "8" } }
+      ],
+      "defaults": { "msaa": "4" }
+    },
+    {
+      "id": "smaa",
+      "label": "SMAA",
+      "group": "Picture",
+      "help": "Smooths the edges MSAA leaves, like those inside textures. Costs a little.",
+      "choices": [
+        { "label": "Off", "set": { "smaa": "0" } },
+        { "label": "On", "set": { "smaa": "1" } }
+      ],
+      "defaults": { "smaa": "0" }
+    },
+    {
+      "id": "aniso",
+      "label": "Texture filtering",
+      "group": "Picture",
+      "help": "Keeps streets and walls sharp at shallow angles. Costs next to nothing.",
+      "choices": [
+        { "label": "Game's own", "set": { "aniso": "1" } },
+        { "label": "2x", "set": { "aniso": "2" } },
+        { "label": "4x", "set": { "aniso": "4" } },
+        { "label": "8x", "set": { "aniso": "8" } },
+        { "label": "16x", "set": { "aniso": "16" } }
+      ],
+      "defaults": { "aniso": "16" }
+    },
+    {
+      "id": "widescreen",
+      "label": "Widescreen",
+      "group": "Picture",
+      "advanced": true,
+      "help": "Experimental: widens the 3D view to 16:9. Not tested through the whole game; menus and the HUD may look stretched.",
+      "choices": [
+        { "label": "Off (4:3)", "set": { "widescreen": "0" } },
+        { "label": "On (16:9)", "set": { "widescreen": "1" } }
+      ],
+      "defaults": { "widescreen": "0" }
+    },
+    {
+      "id": "sound",
+      "label": "Sound",
+      "group": "Sound",
+      "help": "Muted keeps the game silent.",
+      "choices": [
+        { "label": "On", "set": { "mute": "0" } },
+        { "label": "Muted", "set": { "mute": "1" } }
+      ],
+      "defaults": { "mute": "0" }
+    }
+  ],
+  "saves": [
+    "{data}/hdd/UDATA",
+    "{data}/hdd/TDATA",
+    "{data}/settings.ini"
+  ],
+  "folders": {
+    "saves": [{ "path": "{data}/hdd/UDATA" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "mods": [{ "path": "{data}/mods" }],
+    "cache": [{ "path": "{data}/cache" }]
+  },
+  "mods": {
+    "stores": { "gamebanana": 14461 },
+    "loader": "folder"
+  },
+  "actions": [
+    { "id": "saves", "label": "Saves", "help": "Your profiles and saved games, as the game writes them (UDATA/54510018).", "open": "saves" },
+    { "id": "mods", "label": "Open Mods Folder", "help": "Each mod is a folder here, with its files laid out like the disc's (media/..., for example). A folder whose name starts with _ is turned off.", "open": "mods" },
+    { "id": "logs", "label": "Logs", "help": "game.log (the last session), game.1.log (the one before) and setup.log (the last setup).", "open": "logs" },
+    { "id": "shaders", "label": "Shader cache", "help": "Shaders the game has built, so later sessions don't stutter. Clearing only helps if the picture looks wrong after an update.", "clear": "cache/shaders" }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "2": "The game was started with arguments it doesn't understand. Update RecompLauncher and the game, then try again.",
+    "40": "Your copy isn't one this port reads: it needs your own The Punisher for the original Xbox, the USA release (title ID 54510018), as a disc image (.iso) or a folder with default.xbe. Pick it again on the game's page.",
+    "41": "Your Mac needs something first: Apple's Command Line Tools (their installer opened: finish it) or Homebrew (brew.sh) for the build tools. The setup's last lines say which; then set the game up again.",
+    "42": "Couldn't download what the build needs (the xboxrecomp toolkit, Python's capstone or the Homebrew packages). Check the internet connection and set the game up again.",
+    "43": "Building the game failed. Set it up again: it continues where it stopped. setup.log in the logs folder says why.",
+    "44": "The Punisher is already running, or a setup of it is. Close it or wait for it, then try again.",
+    "45": "The game isn't built yet. Set it up again on the game's page (the first time takes 10 to 30 minutes).",
+    "46": "There isn't enough free disk space: the build needs about 4 GB. Free some up, then set the game up again."
+  }
+}

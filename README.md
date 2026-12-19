@@ -1,5 +1,7 @@
 # The Punisher — static recompilation for macOS (Android next)
 
+<a href="https://recomplauncher.com/game/punisher-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 🌐 **English** · [Português (BR)](README.pt-BR.md)
 
 A native port of **The Punisher** (original Xbox, 2005, THQ/Volition, USA,
@@ -32,9 +34,9 @@ It runs at a steady 60 fps at 1080p on an M4 Pro.
 | Audio (music, effects, voices) | ✅ clean in menus and gameplay. Some loud moments of the intro movie clip briefly |
 | Keyboard | ✅ works as the pad by default |
 | Controllers (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ supported through SDL2, but not yet tested on real hardware |
-| Stability | ⚠️ an intermittent freeze a few seconds into the first level was seen once in three runs at 1080p; being fixed |
+| Stability | ✅ the Start/rumble hang is fixed (the USB completion raced the title; the toolkit's DISPATCH gate is on). Six long runs on the Mac, 3×400 s pausing non-stop and 3×11 min of play, all clean |
 | Later levels | ❓ not played yet |
-| Android (Vulkan) | 🚧 next. Research notes are in [docs/ANDROID_NOTES.md](docs/ANDROID_NOTES.md) |
+| Android (Vulkan) | 🚧 plays, in progress: about 50 fps in the heaviest stretch of the first level so far (6,400 draws a frame), 60 in lighter ones, 720p class with MSAA 4x, on-screen controls. Built here only for now: a launcher build from your own disc comes next |
 
 Graphics options:
 
@@ -42,6 +44,51 @@ Graphics options:
 - MSAA (4x by default);
 - optional SMAA;
 - 16x anisotropic filtering.
+
+## Play from RecompLauncher
+
+[RecompLauncher](https://recomplauncher.com/game/punisher-recomp) installs
+the port, builds it from your own disc and starts it:
+
+1. Install The Punisher from RecompLauncher.
+2. Pick your disc image (`.iso`: an XISO or a full dump of the USA disc) or a
+   folder with the disc's files. The launcher checks it and, for the known
+   USA XISO, shows it as verified.
+3. Setup builds the game on your Mac, once: 10 to 30 minutes and about 4 GB.
+   macOS may ask to install Apple's Command Line Tools; CMake, SDL2, OpenSSL
+   and Python 3.12 are installed with Homebrew.
+4. Press Play. Resolution, window, V-Sync, MSAA, SMAA, texture filtering and
+   sound are on the game's Settings tab. Saves are backed up after every
+   session, and mods from [GameBanana](https://gamebanana.com/games/14461)
+   install from its Mods tab.
+
+The launcher only runs [`punisher.sh`](punisher.sh), as described in
+[`recomplauncher.json`](recomplauncher.json). It works the same by hand:
+
+```sh
+./punisher.sh --prepare --game "/path/to/Punisher, The (USA).iso"   # build once
+./punisher.sh --play    --game "/path/to/Punisher, The (USA).iso"   # play
+```
+
+`--prepare` checks the disc (an original Xbox image, title ID `54510018`),
+then runs the `scripts/rebuild.sh` steps below. When the game was already
+built from the same sources and the same `default.xbe`, it stops at once.
+
+`--play` keeps everything the game writes in one data folder: the
+launcher's (`RECOMPLAUNCHER_DATA`), or `~/Library/Application
+Support/punisher-recomp` by hand.
+
+| In the data folder | What it is |
+|---|---|
+| `settings.ini` | The options, one `key=value` a line: `resolution` (`480p` … `4k`), `fullscreen` (0/1), `window_scale` (1–4), `vsync`, `msaa` (1/2/4/8), `smaa`, `aniso` (1–16), `widescreen` (experimental), `mute`. An environment variable from the table under Playing wins over the file. |
+| `hdd/` | The Xbox hard disk: saves in `hdd/UDATA` (`PUNISHER_HDD_DIR`). |
+| `mods/` | One folder per mod, its files laid out like the disc's (`mods/<mod>/data/movies/intro.bik` replaces the disc's `data/movies/intro.bik`). When two mods have the same file, the folder whose name sorts last wins. A folder starting with `_` is turned off. |
+| `cache/` | The shader cache, and the disc-plus-mods folder the game reads. |
+| `logs/` | `game.log` (the last session), `game.1.log` and `setup.log`. |
+
+`scripts/package-recomplauncher.sh <version>` makes the release zip,
+`out/punisher-recomp-<version>-macos-arm64.zip`, with `punisher.sh` and
+`recomplauncher.json` at the top and no game data.
 
 ## Requirements
 
@@ -185,7 +232,8 @@ These are useful when something looks wrong:
 |---|---|
 | [`game/`](game/) | The port: `main.c` (boot, environment, D3D hooks), the renderer (`src/nv2a_gl`, `src/nv2a_metal`), the Mac window and controllers, and `CMakeLists.txt` |
 | [`patches/`](patches/) | The toolkit patch over xboxrecomp v0.19.0 |
-| [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh` |
+| [`punisher.sh`](punisher.sh), [`recomplauncher.json`](recomplauncher.json) | The one program RecompLauncher runs (`--prepare` builds, `--play` plays) and the file that tells it how |
+| [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh`, `package-recomplauncher.sh` |
 | [`docs/`](docs/) | Notes, including the Android research |
 
 ## Credits and licence

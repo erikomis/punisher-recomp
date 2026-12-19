@@ -357,6 +357,68 @@ static void emit_ilu_expr(SB *sb, const Nv2aVshInsn *ins)
     }
 }
 
+/* The functions of the GLSL prelude, apart from its declarations: shared,
+ * word for word, with the Vulkan dialect (vk_vertex_head), whose uniforms
+ * are members of blocks but go by the same names. */
+#define GLSL_PRELUDE_FUNCS \
+"\n" \
+"// The fog factor the combiner's FOG register carries in its alpha.\n" \
+"//\n" \
+"// What arrives is a fog DISTANCE, not a factor: a vertex program writes one\n" \
+"// to oFog (this title writes eye distance, in the hundreds and thousands),\n" \
+"// and the fixed-function transform makes one as NV097_SET_FOG_GEN_MODE\n" \
+"// says. The hardware turns it into a factor with the mode and the two\n" \
+"// parameters the title set (xemu, hw/xbox/nv2a/pgraph/glsl/vsh.c); for\n" \
+"// linear fog the parameters are 1 + end / (end - start) and\n" \
+"// -1 / (end - start), so a distance of zero gives 1.0 and keeps the\n" \
+"// fragment, and one past the end gives 0.0 and paints it in the fog colour.\n" \
+"//\n" \
+"// It stays unclamped here: the fragment stage clamps it after\n" \
+"// interpolation, as the hardware does, so a triangle reaching past the end\n" \
+"// of the fog still shades evenly across. Fog switched off is a factor of\n" \
+"// 1.0 -- the fragment as it is.\n" \
+"float nv_fog_factor(float d, int en, int mode, vec2 p) {\n" \
+"    if (en == 0) return 1.0;\n" \
+"    float f;\n" \
+"    int m = mode & 3;\n" \
+"    if (m == 0) {          // linear: (end - d) / (end - start)\n" \
+"        if (isinf(d)) d = 0.0;\n" \
+"        f = p.x + d * p.y - 1.0;\n" \
+"    } else if (m == 1) {   // exp: 1 / e^(d * density)\n" \
+"        if (mode < 4 && isinf(d)) d = 0.0;\n" \
+"        f = p.x + exp2(d * p.y * 16.0) - 1.5;\n" \
+"    } else {               // exp2: 1 / e^((d * density)^2)\n" \
+"        f = p.x + exp2(-d * d * p.y * p.y * 32.0) - 1.5;\n" \
+"    }\n" \
+"    return mode >= 4 ? abs(f) : f;\n" \
+"}\n" \
+"float nv_fog(float coord) {\n" \
+"    return nv_fog_factor(coord, fogEnable, fogMode, fogParam);\n" \
+"}\n" \
+"\n" \
+"// The NV2A's LIT, which differs from the GL fixed-function one in the\n" \
+"// clamping of the specular exponent -- a program that relies on the clamp\n" \
+"// produces a black highlight without it rather than a wrong one.\n" \
+"vec4 nv_lit(vec4 src) {\n" \
+"    float d = src.x, s = src.y, p = clamp(src.w, -127.9961, 127.9961);\n" \
+"    float spec = (d > 0.0 && s > 0.0) ? exp2(p * log2(max(s, 1e-30))) : 0.0;\n" \
+"    return vec4(1.0, max(d, 0.0), spec, 1.0);\n" \
+"}\n" \
+"\n" \
+"// The NV2A's range for a reciprocal: a magnitude from 2^-64 to 2^64, with the\n" \
+"// sign KEPT (+0 counts as positive, -0 as negative). RCC is 1/x held to it,\n" \
+"// and the hardware holds a vertex's w to it before the rasteriser sees it\n" \
+"// (xemu: clampAwayZeroInf). Behind the camera w is negative, and so is the\n" \
+"// 1/w the title's own epilogue takes with RCC; a range of +2^-64..+2^64\n" \
+"// turned every such 1/w into +2^-64, and every vertex behind the camera of\n" \
+"// a character, a car or a pedestrian into a point in the middle of the\n" \
+"// screen -- the triangles from it to the visible ones are the shards.\n" \
+"float nv_away0(float t) {\n" \
+"    if (t > 0.0 || floatBitsToUint(t) == 0u) return clamp(t, 5.421010862e-20, 1.844674407e19);\n" \
+"    return clamp(t, -1.844674407e19, -5.421010862e-20);\n" \
+"}\n" \
+"float nv_rcc(float x) { return nv_away0(1.0 / x); }\n"
+
 static const char *GLSL_PRELUDE =
 NV2A_GLSL_VERSION
 "// NV2A vertex program, translated.\n"
@@ -384,63 +446,7 @@ NV2A_GLSL_VERSION
 "out vec4 oT2;\n"
 "out vec4 oT3;\n"
 "out float oFogC;\n"
-"\n"
-"// The fog factor the combiner's FOG register carries in its alpha.\n"
-"//\n"
-"// What arrives is a fog DISTANCE, not a factor: a vertex program writes one\n"
-"// to oFog (this title writes eye distance, in the hundreds and thousands),\n"
-"// and the fixed-function transform makes one as NV097_SET_FOG_GEN_MODE\n"
-"// says. The hardware turns it into a factor with the mode and the two\n"
-"// parameters the title set (xemu, hw/xbox/nv2a/pgraph/glsl/vsh.c); for\n"
-"// linear fog the parameters are 1 + end / (end - start) and\n"
-"// -1 / (end - start), so a distance of zero gives 1.0 and keeps the\n"
-"// fragment, and one past the end gives 0.0 and paints it in the fog colour.\n"
-"//\n"
-"// It stays unclamped here: the fragment stage clamps it after\n"
-"// interpolation, as the hardware does, so a triangle reaching past the end\n"
-"// of the fog still shades evenly across. Fog switched off is a factor of\n"
-"// 1.0 -- the fragment as it is.\n"
-"float nv_fog_factor(float d, int en, int mode, vec2 p) {\n"
-"    if (en == 0) return 1.0;\n"
-"    float f;\n"
-"    int m = mode & 3;\n"
-"    if (m == 0) {          // linear: (end - d) / (end - start)\n"
-"        if (isinf(d)) d = 0.0;\n"
-"        f = p.x + d * p.y - 1.0;\n"
-"    } else if (m == 1) {   // exp: 1 / e^(d * density)\n"
-"        if (mode < 4 && isinf(d)) d = 0.0;\n"
-"        f = p.x + exp2(d * p.y * 16.0) - 1.5;\n"
-"    } else {               // exp2: 1 / e^((d * density)^2)\n"
-"        f = p.x + exp2(-d * d * p.y * p.y * 32.0) - 1.5;\n"
-"    }\n"
-"    return mode >= 4 ? abs(f) : f;\n"
-"}\n"
-"float nv_fog(float coord) {\n"
-"    return nv_fog_factor(coord, fogEnable, fogMode, fogParam);\n"
-"}\n"
-"\n"
-"// The NV2A's LIT, which differs from the GL fixed-function one in the\n"
-"// clamping of the specular exponent -- a program that relies on the clamp\n"
-"// produces a black highlight without it rather than a wrong one.\n"
-"vec4 nv_lit(vec4 src) {\n"
-"    float d = src.x, s = src.y, p = clamp(src.w, -127.9961, 127.9961);\n"
-"    float spec = (d > 0.0 && s > 0.0) ? exp2(p * log2(max(s, 1e-30))) : 0.0;\n"
-"    return vec4(1.0, max(d, 0.0), spec, 1.0);\n"
-"}\n"
-"\n"
-"// The NV2A's range for a reciprocal: a magnitude from 2^-64 to 2^64, with the\n"
-"// sign KEPT (+0 counts as positive, -0 as negative). RCC is 1/x held to it,\n"
-"// and the hardware holds a vertex's w to it before the rasteriser sees it\n"
-"// (xemu: clampAwayZeroInf). Behind the camera w is negative, and so is the\n"
-"// 1/w the title's own epilogue takes with RCC; a range of +2^-64..+2^64\n"
-"// turned every such 1/w into +2^-64, and every vertex behind the camera of\n"
-"// a character, a car or a pedestrian into a point in the middle of the\n"
-"// screen -- the triangles from it to the visible ones are the shards.\n"
-"float nv_away0(float t) {\n"
-"    if (t > 0.0 || floatBitsToUint(t) == 0u) return clamp(t, 5.421010862e-20, 1.844674407e19);\n"
-"    return clamp(t, -1.844674407e19, -5.421010862e-20);\n"
-"}\n"
-"float nv_rcc(float x) { return nv_away0(1.0 / x); }\n";
+GLSL_PRELUDE_FUNCS;
 
 /*
  * The position, computed the same way in every program.
@@ -498,7 +504,7 @@ int nv2a_vsh_msl_invariant;
  */
 int nv2a_vsh_zrev;
 int nv2a_vsh_gl_clip_z01;
-static void depth_defines(SB *sb, int msl)
+static void depth_defines(SB *sb, int msl)   /* msl: or Vulkan -- z from 0 to w */
 {
     sb_add(sb, "#define NV2A_CLIP_Z01 %d\n#define NV2A_ZREV %d\n",
            msl ? 1 : nv2a_vsh_gl_clip_z01 ? 1 : 0, nv2a_vsh_zrev ? 1 : 0);
@@ -861,9 +867,12 @@ static void emit_program_body(SB *sb, const Nv2aVshProgram *p)
  */
 static void msl_vertex_head(SB *sb, uint16_t inputs_read);
 static void msl_vertex_tail(SB *sb);
+static void vk_vertex_head(SB *sb, uint16_t inputs_read);
 
-static int emit_ff(const Nv2aVshFixed *f, char *buf, int bufsize, int msl)
+/* `lang`: NV2A_LANG_GLSL, _MSL or _VK. */
+static int emit_ff(const Nv2aVshFixed *f, char *buf, int bufsize, int lang)
 {
+    int msl = (lang == NV2A_LANG_MSL);
     SB sb = { buf, bufsize, 0, 0 };
     int i, j, skin;
     /* Generated texture coordinates (NV097_SET_TEXGEN_*): what they are made
@@ -882,6 +891,8 @@ static int emit_ff(const Nv2aVshFixed *f, char *buf, int bufsize, int msl)
 
     if (msl) {
         msl_vertex_head(&sb, f->inputs_read);
+    } else if (lang == NV2A_LANG_VK) {
+        vk_vertex_head(&sb, f->inputs_read);
     } else {
     sb_add(&sb, "%s", GLSL_PRELUDE);
     depth_defines(&sb, 0);
@@ -1254,7 +1265,7 @@ static int emit_ff(const Nv2aVshFixed *f, char *buf, int bufsize, int msl)
 
 int nv2a_vsh_emit_ff_glsl(const Nv2aVshFixed *f, char *buf, int bufsize)
 {
-    return emit_ff(f, buf, bufsize, 0);
+    return emit_ff(f, buf, bufsize, NV2A_LANG_GLSL);
 }
 
 /* The same transform as a Metal vertex function: the body above, word for
@@ -1263,7 +1274,7 @@ int nv2a_vsh_emit_ff_glsl(const Nv2aVshFixed *f, char *buf, int bufsize)
  * members there and never touch c[], for the reason given above. */
 int nv2a_vsh_emit_ff_msl(const Nv2aVshFixed *f, char *buf, int bufsize)
 {
-    return emit_ff(f, buf, bufsize, 1);
+    return emit_ff(f, buf, bufsize, NV2A_LANG_MSL);
 }
 
 
@@ -1480,6 +1491,101 @@ int nv2a_vsh_emit_msl(const Nv2aVshProgram *p, char *buf, int bufsize)
     emit_program_body(&sb, p);
     msl_vertex_tail(&sb);
     return sb.overflow ? 0 : sb.pos;
+}
+
+/* ---- Vulkan ------------------------------------------------------------ */
+
+/*
+ * GLSL 450 for Vulkan: the GLSL body and the GLSL prelude's functions, word
+ * for word, in Metal's data model -- because that is what Vulkan has too.
+ * There are no loose uniforms and no generic vertex attributes, so:
+ *
+ *   - the uniforms are members of one block without an instance name
+ *     (Nv2aVU, from nv2a_uniform_vk_block: every member at the offset the
+ *     Metal struct has it), so the body reads them by their bare names with
+ *     no #defines at all; c[] is a block of its own;
+ *   - the inputs are pulled: one storage buffer of packed floats and the
+ *     Nv2aMslAttrTable as a block, exactly as Metal -- except that the table
+ *     also says where vertex 0 is (nv_base, the struct's pad[0]): the
+ *     backend binds a whole buffer rather than one at an offset;
+ *   - the varyings are ordinary outputs at locations 0..6, which the
+ *     fragment emitter repeats (nv2a_psh.c).
+ *
+ * Clip space: z from 0 to w (NV2A_CLIP_Z01 = 1, as Metal) and y UP, as every
+ * dialect here writes it. Vulkan's y runs down, and the backend turns it over
+ * with a viewport of negative height rather than this epilogue negating y:
+ * that way a target holds its top row first, winding and scissors are what
+ * they are on Metal, and no shader differs from Metal's in sign.
+ *
+ * The table's sixteen offsets are four uvec4: an array of uint in a std140
+ * block is sixteen bytes an element, which is not what the host struct has.
+ */
+int nv2a_vsh_vk_ssbo_uniforms;      /* set by the backend: see nv2a_vsh.h */
+
+static void vk_vertex_head(SB *sb, uint16_t inputs_read)
+{
+    char tmp[4096];
+    int i;
+
+    sb_add(sb,
+        "#version 450\n"
+        "#extension GL_EXT_scalar_block_layout : require\n"
+        "// NV2A vertex program, translated (Vulkan).\n");
+    depth_defines(sb, 1);
+    if (vsh_invariant()) sb_add(sb, "%s", GLSL_INVARIANT);
+    sb_add(sb,
+        "layout(std430, set = %d, binding = %d) readonly buffer Nv2aVB { float nv_vb[]; };\n"
+        "layout(std140, set = %d, binding = %d) uniform Nv2aC { vec4 c[%d]; };\n",
+        NV2A_VK_SET_BUFFERS, NV2A_VK_BIND_VERTS,
+        NV2A_VK_SET_BUFFERS, NV2A_VK_BIND_CONSTS, NV2A_VSH_NUM_CONSTS);
+    if (nv2a_uniform_vk_block(tmp, (int)sizeof tmp, 0, NV2A_VK_BIND_VU, nv2a_vsh_vk_ssbo_uniforms))
+        sb_add(sb, "%s", tmp);
+    else sb->overflow = 1;
+    sb_add(sb,
+        "// Nv2aMslAttrTable on the host side (nv2a_backend.h).\n"
+        "layout(std140, set = %d, binding = %d) uniform Nv2aAttrTable {\n"
+        "    uint  nv_stride;     // floats per vertex\n"
+        "    uint  nv_mask;       // bit N: attribute N comes from the array\n"
+        "    uint  nv_base;       // where vertex 0 starts in nv_vb, in floats\n"
+        "    uint  nv_pad;\n"
+        "    uvec4 nv_off[4];     // where each sits within a vertex, in floats\n"
+        "    vec4  nv_value[16];  // the rest: one value for the whole draw\n"
+        "};\n"
+        "vec4 nv_attr(uint i) {\n"
+        "    if ((nv_mask & (1u << i)) != 0u) {\n"
+        "        uint p = nv_base + uint(gl_VertexIndex) * nv_stride + nv_off[i >> 2u][i & 3u];\n"
+        "        return vec4(nv_vb[p], nv_vb[p + 1u], nv_vb[p + 2u], nv_vb[p + 3u]);\n"
+        "    }\n"
+        "    return nv_value[i];\n"
+        "}\n"
+        "layout(location = 0) out vec4 oD0;\n"
+        "layout(location = 1) out vec4 oD1;\n"
+        "layout(location = 2) out vec4 oT0;\n"
+        "layout(location = 3) out vec4 oT1;\n"
+        "layout(location = 4) out vec4 oT2;\n"
+        "layout(location = 5) out vec4 oT3;\n"
+        "layout(location = 6) out float oFogC;\n"
+        "%s"
+        "\nvoid main() {\n",
+        NV2A_VK_SET_BUFFERS, NV2A_VK_BIND_ATTRS, GLSL_PRELUDE_FUNCS);
+    for (i = 0; i < NV2A_VSH_NUM_INPUTS; i++)
+        if (inputs_read & (1u << i))
+            sb_add(sb, "    vec4 v%d = nv_attr(%du);\n", i, i);
+    sb_add(sb, "    // nv2a body\n");
+}
+
+int nv2a_vsh_emit_vk(const Nv2aVshProgram *p, char *buf, int bufsize)
+{
+    SB sb = { buf, bufsize, 0, 0 };
+    vk_vertex_head(&sb, p->inputs_read);
+    emit_program_body(&sb, p);
+    sb_add(&sb, "}\n");
+    return sb.overflow ? 0 : sb.pos;
+}
+
+int nv2a_vsh_emit_ff_vk(const Nv2aVshFixed *f, char *buf, int bufsize)
+{
+    return emit_ff(f, buf, bufsize, NV2A_LANG_VK);
 }
 
 /* ---- disassembly -------------------------------------------------------- */

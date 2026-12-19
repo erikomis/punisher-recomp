@@ -151,6 +151,26 @@ int nv2a_vsh_emit_msl(const Nv2aVshProgram *p, char *buf, int bufsize);
  * fragment emitter can repeat it verbatim rather than keeping its own copy. */
 const char *nv2a_msl_varying_struct(void);
 
+/*
+ * The same decoded program as GLSL 450 for Vulkan (to be compiled to SPIR-V):
+ * the GLSL body in Metal's data model. What a Vulkan backend has to match
+ * (the NV2A_VK_* numbers in nv2a_backend.h):
+ *
+ *   - inputs    pulled: a storage buffer of packed floats and the
+ *               Nv2aMslAttrTable as a uniform block, whose pad[0] is the
+ *               float index of vertex 0 in that buffer
+ *   - constants c[] in a uniform block of its own; everything else in the
+ *               Nv2aVU block, laid out by nv2a_uniform_msl_offset()
+ *   - outputs   locations 0..6: oD0, oD1, oT0..oT3, oFogC
+ *   - clip      z from 0 to w; y up, so the viewport's height is negative
+ *   - entry     main
+ */
+int nv2a_vsh_emit_vk(const Nv2aVshProgram *p, char *buf, int bufsize);
+/* Set (before any program is emitted) by a Vulkan backend on a device
+ * without uniformBufferStandardLayout: the Nv2aVU and Nv2aFU blocks are then
+ * declared as read-only storage buffers, which may always be std430. */
+extern int nv2a_vsh_vk_ssbo_uniforms;
+
 /* Set (before any program is emitted) by a Metal backend whose compiler
  * honours [[invariant]] -- one that compiles with preserveInvariance. */
 extern int nv2a_vsh_msl_invariant;
@@ -255,5 +275,6 @@ int nv2a_vsh_emit_ff_glsl(const Nv2aVshFixed *f, char *buf, int bufsize);
  * members of their own, never the 192-entry file -- see the note in
  * nv2a_vsh_emit_ff_glsl. */
 int nv2a_vsh_emit_ff_msl(const Nv2aVshFixed *f, char *buf, int bufsize);
+int nv2a_vsh_emit_ff_vk(const Nv2aVshFixed *f, char *buf, int bufsize);
 
 #endif /* NV2A_VSH_H */

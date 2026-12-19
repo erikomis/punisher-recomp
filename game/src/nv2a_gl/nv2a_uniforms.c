@@ -193,3 +193,49 @@ int nv2a_uniform_msl_defines(char *buf, int cap, int frag, const char *prefix)
     }
     return pos;
 }
+
+/* ---- Vulkan ---------------------------------------------------------------
+ *
+ * The same two structs as GLSL 450 uniform blocks. The offsets are the Metal
+ * ones above, written out member by member, so nothing depends on GLSL's own
+ * layout rules agreeing with Metal's -- except the stride inside an array and
+ * the shape of a mat2, which an offset cannot say: std430 gives both what
+ * Metal has (floats four bytes apart, vec3 sixteen, a mat2 as two vec2). */
+static const char *glsl_type(int type)
+{
+    switch (type) {
+    case NV2A_UT_FLOAT: return "float";
+    case NV2A_UT_INT:   return "int";
+    case NV2A_UT_VEC2:  return "vec2";
+    case NV2A_UT_VEC3:  return "vec3";
+    case NV2A_UT_VEC4:  return "vec4";
+    case NV2A_UT_MAT2:  return "mat2";
+    default:            return "?";
+    }
+}
+
+int nv2a_uniform_vk_block(char *buf, int cap, int frag, int binding, int as_ssbo)
+{
+    int pos = 0, id, n;
+    if (!g_laid_out) lay_out();
+    n = snprintf(buf, (size_t)cap, "layout(std430, set = %d, binding = %d) %s %s {\n",
+                 NV2A_VK_SET_BUFFERS, binding, as_ssbo ? "readonly buffer" : "uniform",
+                 frag ? "Nv2aFU" : "Nv2aVU");
+    if (n < 0 || n >= cap) return 0;
+    pos += n;
+    for (id = 0; id < NV2A_U_COUNT; id++) {
+        const Nv2aUniformDesc *d = &nv2a_uniform_desc[id];
+        if (!in_struct(id) || d->frag != (frag ? 1 : 0)) continue;
+        if (d->count > 1)
+            n = snprintf(buf + pos, (size_t)(cap - pos), "    layout(offset = %u) %s %s[%u];\n",
+                         (unsigned)g_off[id], glsl_type(d->type), d->name, (unsigned)d->count);
+        else
+            n = snprintf(buf + pos, (size_t)(cap - pos), "    layout(offset = %u) %s %s;\n",
+                         (unsigned)g_off[id], glsl_type(d->type), d->name);
+        if (n < 0 || n >= cap - pos) return 0;
+        pos += n;
+    }
+    n = snprintf(buf + pos, (size_t)(cap - pos), "};\n");
+    if (n < 0 || n >= cap - pos) return 0;
+    return pos + n;
+}

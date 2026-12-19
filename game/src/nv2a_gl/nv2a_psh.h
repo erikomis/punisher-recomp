@@ -116,9 +116,18 @@ int nv2a_psh_emit_glsl(const Nv2aPshState *ps, char *buf, int bufsize);
  */
 int nv2a_psh_emit_msl(const Nv2aPshState *ps, char *buf, int bufsize);
 
+/*
+ * And as GLSL 450 for Vulkan: the varyings at locations 0..6 as the vertex
+ * stage writes them, the Nv2aFU block at NV2A_VK_BIND_FU, and a combined
+ * image sampler at set NV2A_VK_SET_TEXTURES, binding N, for each bound
+ * stage. With w_buffer set it writes gl_FragDepth.
+ */
+int nv2a_psh_emit_vk(const Nv2aPshState *ps, char *buf, int bufsize);
+
 /* A shader that paints every fragment drawTint, for the diagnostics that
- * colour draws by identity. msl selects the dialect. */
-int nv2a_psh_emit_solid(char *buf, int bufsize, int msl);
+ * colour draws by identity. `lang` selects the dialect: NV2A_LANG_GLSL (0),
+ * NV2A_LANG_MSL (1) or NV2A_LANG_VK. */
+int nv2a_psh_emit_solid(char *buf, int bufsize, int lang);
 
 #ifdef __cplusplus
 }

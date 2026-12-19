@@ -208,8 +208,31 @@ static void emit_store(SB *s, unsigned reg, int stage, const char *value,
 
 /* ---- shader ------------------------------------------------------------- */
 
-static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int msl)
+/* The fragment stage's head in GLSL 450 for Vulkan (nv2a_vsh.c, "Vulkan"):
+ * the varyings at the vertex stage's locations, the uniforms as the Nv2aFU
+ * block -- no instance name, so the body's bare names are its members -- and
+ * the output. */
+static void vk_frag_head(SB *s)
 {
+    char fu[4096];
+    sb(s,
+       "layout(location = 0) in vec4 oD0;\n"
+       "layout(location = 1) in vec4 oD1;\n"
+       "layout(location = 2) in vec4 oT0;\n"
+       "layout(location = 3) in vec4 oT1;\n"
+       "layout(location = 4) in vec4 oT2;\n"
+       "layout(location = 5) in vec4 oT3;\n"
+       "layout(location = 6) in float oFogC;\n");
+    if (nv2a_uniform_vk_block(fu, (int)sizeof fu, 1, NV2A_VK_BIND_FU, nv2a_vsh_vk_ssbo_uniforms))
+        sb(s, "%s", fu);
+    else s->overflow = 1;
+    sb(s, "layout(location = 0) out vec4 frag;\n");
+}
+
+/* `lang`: NV2A_LANG_GLSL, _MSL or _VK. */
+static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int lang)
+{
+    int msl = (lang == NV2A_LANG_MSL), vk = (lang == NV2A_LANG_VK);
     SB s = { buf, bufsize, 0, 0 };
     int stages = (int)(ps->control & 0xF);
     int i;
@@ -263,6 +286,21 @@ static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int msl)
                    "    float4 color [[color(0)]];\n"
                    "    float  depth [[depth(any)]];\n"
                    "};\n\n");
+    } else if (vk) {
+        sb(&s,
+           "#version 450\n"
+           "#extension GL_EXT_scalar_block_layout : require\n"
+           "#ifdef NV2A_ZVIEW_ON\n#define NV2A_ZVIEW 1\n#endif\n"
+           "// NV2A register combiners, translated (%d stage%s, Vulkan).\n"
+           "#define NV2A_DISCARD discard\n"
+           "#define NV2A_TEX(t, uv) texture(t, uv)\n",
+           stages, stages == 1 ? "" : "s");
+        vk_frag_head(&s);
+        /* Only the bound stages, as everywhere: binding = stage. */
+        for (i = 0; i < 4; i++)
+            if (ps->tex_bound[i])
+                sb(&s, "layout(set = %d, binding = %d) uniform sampler2D tex%d;\n",
+                   NV2A_VK_SET_TEXTURES, i, i);
     } else {
         sb(&s,
            NV2A_GLSL_VERSION
@@ -341,6 +379,7 @@ static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int msl)
            "    // nv2a body\n");
     } else {
         sb(&s, "\nvoid main() {\n");
+        if (vk) sb(&s, "    // nv2a body\n");
     }
     for (i = 0; i < 4; i++) {
         /* The texture shader for this stage (xemu psh.c, PS_TEXTUREMODES_*):
@@ -673,10 +712,15 @@ static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int msl)
  * switches that paint draws by identity (RECOMP_GL_SOLID, _DRAWID, _TINT_*)
  * draw with. Declares the same uniforms as a real combiner shader so that
  * nothing about binding it differs. */
-int nv2a_psh_emit_solid(char *buf, int bufsize, int msl)
+int nv2a_psh_emit_solid(char *buf, int bufsize, int lang)
 {
     SB s = { buf, bufsize, 0, 0 };
-    if (msl) {
+    int msl = (lang == NV2A_LANG_MSL);
+    if (lang == NV2A_LANG_VK) {
+        sb(&s, "#version 450\n#extension GL_EXT_scalar_block_layout : require\n");
+        vk_frag_head(&s);
+        sb(&s, "void main() {\n    // nv2a body\n    frag = drawTint;\n}\n");
+    } else if (msl) {
         char fu[2048];
         sb(&s, "#include <metal_stdlib>\nusing namespace metal;\n%s\n",
            nv2a_msl_varying_struct());
@@ -701,10 +745,15 @@ int nv2a_psh_emit_solid(char *buf, int bufsize, int msl)
 
 int nv2a_psh_emit_glsl(const Nv2aPshState *ps, char *buf, int bufsize)
 {
-    return psh_emit(ps, buf, bufsize, 0);
+    return psh_emit(ps, buf, bufsize, NV2A_LANG_GLSL);
 }
 
 int nv2a_psh_emit_msl(const Nv2aPshState *ps, char *buf, int bufsize)
 {
-    return psh_emit(ps, buf, bufsize, 1);
+    return psh_emit(ps, buf, bufsize, NV2A_LANG_MSL);
+}
+
+int nv2a_psh_emit_vk(const Nv2aPshState *ps, char *buf, int bufsize)
+{
+    return psh_emit(ps, buf, bufsize, NV2A_LANG_VK);
 }

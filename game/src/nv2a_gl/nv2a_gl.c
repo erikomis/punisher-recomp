@@ -2824,12 +2824,34 @@ static uint32_t surface_texture(uint32_t offset, uint32_t w, uint32_t h)
  * is reaching the surface at all -- which is a different bug from it being
  * shaded to black or hidden behind the depth test. The shader is
  * nv2a_psh_emit_solid(); this is its buffer. */
+/* The emitters, in the backend's language: GLSL for OpenGL, the Metal
+ * Shading Language, or GLSL 450 for Vulkan. One body generator behind all
+ * three (nv2a_vsh.c, nv2a_psh.c). */
+static int emit_vp(const Nv2aVshProgram *p, char *buf, int n)
+{
+    return G->lang == NV2A_LANG_MSL ? nv2a_vsh_emit_msl(p, buf, n)
+         : G->lang == NV2A_LANG_VK  ? nv2a_vsh_emit_vk(p, buf, n)
+                                    : nv2a_vsh_emit_glsl(p, buf, n);
+}
+static int emit_ffv(const Nv2aVshFixed *f, char *buf, int n)
+{
+    return G->lang == NV2A_LANG_MSL ? nv2a_vsh_emit_ff_msl(f, buf, n)
+         : G->lang == NV2A_LANG_VK  ? nv2a_vsh_emit_ff_vk(f, buf, n)
+                                    : nv2a_vsh_emit_ff_glsl(f, buf, n);
+}
+static int emit_psh(const Nv2aPshState *ps, char *buf, int n)
+{
+    return G->lang == NV2A_LANG_MSL ? nv2a_psh_emit_msl(ps, buf, n)
+         : G->lang == NV2A_LANG_VK  ? nv2a_psh_emit_vk(ps, buf, n)
+                                    : nv2a_psh_emit_glsl(ps, buf, n);
+}
+
 static char *frag_solid(void)
 {
     static char *src;
     if (!src) {
         src = (char *)malloc(16 * 1024);
-        if (src && !nv2a_psh_emit_solid(src, 16 * 1024, G->lang == NV2A_LANG_MSL)) {
+        if (src && !nv2a_psh_emit_solid(src, 16 * 1024, G->lang)) {
             free(src); src = NULL;
         }
     }
@@ -3204,8 +3226,7 @@ static int ff_program_for_current(void)
 
     vsrc = (char *)malloc(96 * 1024);
     if (!vsrc) return -1;
-    if (!(msl ? nv2a_vsh_emit_ff_msl(&f, vsrc, 96 * 1024)
-              : nv2a_vsh_emit_ff_glsl(&f, vsrc, 96 * 1024))) {
+    if (!(emit_ffv(&f, vsrc, 96 * 1024))) {
         free(vsrc); S.shader_fails++; return -1;
     }
     if (getenv("RECOMP_GL_DUMP_FF")) {
@@ -3217,8 +3238,7 @@ static int ff_program_for_current(void)
     }
     fsrc = (char *)malloc(96 * 1024);
     if (!fsrc) { free(vsrc); return -1; }
-    if (!(msl ? nv2a_psh_emit_msl(&S.psh, fsrc, 96 * 1024)
-              : nv2a_psh_emit_glsl(&S.psh, fsrc, 96 * 1024))) {
+    if (!(emit_psh(&S.psh, fsrc, 96 * 1024))) {
         free(fsrc); free(vsrc); S.shader_fails++; return -1;
     }
     if (msl && getenv("RECOMP_GL_DUMP_MSL")) dump_msl_pair(hash, vsrc, fsrc);
@@ -3327,8 +3347,7 @@ static int program_for_current(void)
 
     vsrc = (char *)malloc(96 * 1024);
     if (!vsrc) return -1;
-    if (!(msl ? nv2a_vsh_emit_msl(&vp, vsrc, 96 * 1024)
-              : nv2a_vsh_emit_glsl(&vp, vsrc, 96 * 1024))) {
+    if (!(emit_vp(&vp, vsrc, 96 * 1024))) {
         free(vsrc); S.shader_fails++; return -1;
     }
     if (getenv("RECOMP_GL_DUMP_RAW")) {
@@ -3362,8 +3381,7 @@ static int program_for_current(void)
 
     fsrc = (char *)malloc(96 * 1024);
     if (!fsrc) { free(vsrc); return -1; }
-    if (!(msl ? nv2a_psh_emit_msl(&S.psh, fsrc, 96 * 1024)
-              : nv2a_psh_emit_glsl(&S.psh, fsrc, 96 * 1024))) {
+    if (!(emit_psh(&S.psh, fsrc, 96 * 1024))) {
         free(fsrc); free(vsrc); S.shader_fails++; return -1;
     }
     /* RECOMP_GL_DUMP_MSL=<dir>: every program's Metal translation, from
@@ -12904,13 +12922,13 @@ static void seed_import(const char *dir, const char *tag, int msl)
         if (kind == 1 && vlen && vlen % 16 == 0 && vlen <= NV2A_VSH_MAX_INSNS * 16u) {
             Nv2aVshProgram vp;
             if (nv2a_vsh_decode((const uint32_t *)vd, (int)(vlen / 16), &vp) > 0 && (vp.outputs_written & 1u))
-                ok = msl ? nv2a_vsh_emit_msl(&vp, v, 96 * 1024) : nv2a_vsh_emit_glsl(&vp, v, 96 * 1024);
+                ok = emit_vp(&vp, v, 96 * 1024);
         } else if (kind == 2 && vlen == sizeof(Nv2aVshFixed)) {
             Nv2aVshFixed ff;
             memcpy(&ff, vd, sizeof ff);
-            ok = msl ? nv2a_vsh_emit_ff_msl(&ff, v, 96 * 1024) : nv2a_vsh_emit_ff_glsl(&ff, v, 96 * 1024);
+            ok = emit_ffv(&ff, v, 96 * 1024);
         }
-        if (ok) ok = msl ? nv2a_psh_emit_msl(&ps, f, 96 * 1024) : nv2a_psh_emit_glsl(&ps, f, 96 * 1024);
+        if (ok) ok = emit_psh(&ps, f, 96 * 1024);
         if (!ok) { failed++; continue; }
         {
             uint64_t key = nv2a_sc_key(v, f);
@@ -12954,8 +12972,8 @@ static void shader_cache_start(void)
     memset(&f0, 0, sizeof f0);
     f0.inputs_read = 1;
     memset(&p0, 0, sizeof p0);
-    if (v && f && (msl ? nv2a_vsh_emit_ff_msl(&f0, v, 96 * 1024) : nv2a_vsh_emit_ff_glsl(&f0, v, 96 * 1024))
-              && (msl ? nv2a_psh_emit_msl(&p0, f, 96 * 1024) : nv2a_psh_emit_glsl(&p0, f, 96 * 1024)))
+    if (v && f && (emit_ffv(&f0, v, 96 * 1024))
+              && (emit_psh(&p0, f, 96 * 1024)))
         fp = nv2a_sc_key(v, f);
     free(v);
     free(f);
@@ -13015,6 +13033,23 @@ static int gfx_init(uint32_t w, uint32_t h)
     want_metal = (v && *v) ? !strcmp(v, "metal") : metal_window;
 #if defined(NV2A_GL_USE_NONE)
     want_metal = 1;                   /* there is nothing else */
+#endif
+#if defined(NV2A_HAVE_VULKAN)
+    /* Android: Vulkan and nothing else. Chosen under its own define, as
+     * Metal is under NV2A_HAVE_METAL; RECOMP_BACKEND can only ask for it. */
+    if (!(v && *v) || !strcmp(v, "vulkan")) {
+        const Nv2aGfx *k = nv2a_gfx_vulkan();
+        if (k && k->init()) {
+            G = k;
+            g_is_gl = 0;
+            fprintf(stderr, "  [GL] backend: %s\n", G->name);
+            zrev_start();
+            aa_start();
+            shader_cache_start();
+            return 1;
+        }
+        fprintf(stderr, "  [GL] Vulkan backend unavailable\n");
+    }
 #endif
     if (want_metal) {
         const Nv2aGfx *m = nv2a_gfx_metal();

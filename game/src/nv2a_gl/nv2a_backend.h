@@ -170,7 +170,11 @@ enum {
 };
 
 /* The shading language a backend compiles. */
-enum { NV2A_LANG_GLSL = 0, NV2A_LANG_MSL = 1 };
+enum { NV2A_LANG_GLSL = 0, NV2A_LANG_MSL = 1,
+       /* GLSL 450 for Vulkan, compiled to SPIR-V by the backend: Metal's data
+        * model (vertex pulling, a uniform block per stage laid out from the
+        * same table, c[] in a block of its own) in GLSL's syntax. */
+       NV2A_LANG_VK = 2 };
 
 /* The first lines of every GLSL program: OpenGL 3.3 core, or OpenGL ES 3.2
  * (NV2A_GLES: Android), which wants its version line and then a precision for
@@ -246,6 +250,18 @@ uint32_t nv2a_uniform_msl_struct_size(int frag);
 int nv2a_uniform_msl_struct(char *buf, int cap, int frag);
 int nv2a_uniform_msl_defines(char *buf, int cap, int frag, const char *prefix);
 
+/* The same struct as a GLSL 450 block for Vulkan: "layout(std430, set = 0,
+ * binding = N) uniform Nv2aVU { layout(offset = 0) vec4 vpScale; ... };",
+ * every member at the offset nv2a_uniform_msl_offset() gives, so the host
+ * side of the buffer is Metal's, unchanged. The block has no instance name:
+ * a shader body reads the members by their bare GLSL names. std430 in a
+ * uniform block (float arrays four bytes apart, a mat2 in sixteen) needs
+ * GL_EXT_scalar_block_layout in the shader and uniformBufferStandardLayout
+ * on the device; `as_ssbo` declares it "readonly buffer" instead, for a
+ * device without. Returns the characters written, 0 if `cap` was too
+ * small. */
+int nv2a_uniform_vk_block(char *buf, int cap, int frag, int binding, int as_ssbo);
+
 /* The vertex-fetch table a Metal vertex function reads its inputs through
  * (vertex pulling: one buffer of packed floats, an offset per attribute, and
  * the value of every attribute that has no array). Host twin of the MSL
@@ -253,7 +269,8 @@ int nv2a_uniform_msl_defines(char *buf, int cap, int frag, const char *prefix);
 typedef struct {
     uint32_t stride;          /* floats per vertex */
     uint32_t mask;            /* bit N: attribute N comes from the array */
-    uint32_t pad[2];
+    uint32_t pad[2];          /* Vulkan: pad[0] is the float index of vertex 0
+                                 in the buffer (Metal binds at an offset) */
     uint32_t off[16];         /* float offset of each, within a vertex */
     float    value[16][4];    /* the others: one value for the whole draw */
 } Nv2aMslAttrTable;
@@ -264,6 +281,17 @@ typedef struct {
 #define NV2A_MSL_BUF_VU       2
 #define NV2A_MSL_BUF_ATTRS    3
 #define NV2A_MSL_BUF_FU       0
+
+/* Vulkan: the descriptor sets and bindings the emitted GLSL and the backend
+ * agree on. Set 0 is the draw's buffers, set 1 its four textures (combined
+ * image samplers, binding = stage). */
+#define NV2A_VK_SET_BUFFERS   0
+#define NV2A_VK_SET_TEXTURES  1
+#define NV2A_VK_BIND_VERTS    0   /* storage buffer: float nv_vb[] */
+#define NV2A_VK_BIND_CONSTS   1   /* uniform block: vec4 c[192] */
+#define NV2A_VK_BIND_VU       2   /* uniform block Nv2aVU */
+#define NV2A_VK_BIND_ATTRS    3   /* uniform block: Nv2aMslAttrTable */
+#define NV2A_VK_BIND_FU       4   /* uniform block Nv2aFU (fragment stage) */
 
 /*
  * The device.
@@ -434,6 +462,9 @@ typedef struct Nv2aGfx {
  * device, no Metal in this build). */
 const Nv2aGfx *nv2a_gfx_gl(void);
 const Nv2aGfx *nv2a_gfx_metal(void);
+/* Vulkan (nv2a_vulkan/nv2a_vulkan.c): Android. Only in a build with
+ * NV2A_HAVE_VULKAN. */
+const Nv2aGfx *nv2a_gfx_vulkan(void);
 
 #ifdef __cplusplus
 }

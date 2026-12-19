@@ -33,6 +33,7 @@ for s in "${STEPS[@]}"; do
                         "$PY" -m tools.abi_analysis "$G/default.xbe") ;;
     lift)    (cd "$TK" && "$PY" -m tools.recomp "$G/default.xbe" --all --split 250 \
                         --game-name "The Punisher" --gen-dir "$ROOT/game/src/recomp/gen" \
+                        --exclude-manual "$ROOT/game/src/recomp_manual.c" \
                         > "$G/recomp_log.txt" 2>&1); tail -5 "$G/recomp_log.txt" ;;
     build)   cmake -S game -B game/build -DCMAKE_BUILD_TYPE=Release
              cmake --build game/build -j"$JOBS" ;;

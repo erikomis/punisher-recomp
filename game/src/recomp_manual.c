@@ -86,6 +86,314 @@ extern ptrdiff_t g_xbox_mem_offset;
  *       g_eax = result;
  *   }
  */
+/* ── D3D's waits for the GPU, done on the host ───────────────────────────────
+ *
+ * Two of XDK D3D's waits are spins, and a profile of gameplay had the title's
+ * main thread in them for nine samples in ten -- a whole core burning (heat
+ * and throttling on a phone) with the guest CPU lock held, so no other title
+ * thread ran meanwhile:
+ *
+ *   sub_00323100  the flush before a kick: sets bit 16 of PFB 0x100410 and
+ *                 spins until the GPU clears it. Nothing here needs flushing
+ *                 (the pushbuffer is plain memory the executor reads), and
+ *                 the bit was only cleared when the executor's thread next
+ *                 polled -- up to a whole frame later while it presented.
+ *   sub_00322C90  D3D_BlockOnTime, the wait for a fence: spins on the
+ *                 semaphore at *(device+0x30), or patches a software method
+ *                 into the pushbuffer and sleeps on the busy event.
+ *
+ * So the flush is a memory barrier, and the fence wait happens here first:
+ * asleep on a condition variable the executor signals at every semaphore
+ * release (nv2a_pb_fence_written), with the guest CPU given up as a kernel
+ * wait gives it up. D3D's own wait then runs, finds the fence reached and
+ * returns at once. A wake-up cannot be lost for long: each sleep is 1 ms at
+ * most. If the GPU runs out of work with the fence still ahead, this returns
+ * and D3D waits as it always did -- the kick watchdog's rescues (main.c)
+ * cover that case as before.
+ *
+ * D3D leaves some fences unkicked (InsertFence's "no kickoff" flag) and on
+ * the console something else kicks before the wait ends; here the wait kicks
+ * through D3D's own KickOff first, on the title's thread, where the watchdog
+ * used to push PUT from outside after 4 ms.
+ *
+ * The generated bodies are sub_X_gen: tools.recomp emits them under that name
+ * for every sub_X this file defines (--exclude-manual game/src/recomp_manual.c).
+ * PUNISHER_HOST_FENCE_WAIT=0 runs the title's own spins.
+ * (The design is JSRF-Unleashed's xbox_nv2a_fence_wait, MIT.) */
+#include <pthread.h>
+#include <stdlib.h>
+#include <time.h>
+#include "recomp_types.h"
+
+extern void sub_00322C90_gen(void);     /* D3D_BlockOnTime(fence, flags), ret 8 */
+extern void sub_00323100_gen(void);     /* the PFB flush */
+extern void sub_003229A0(void);         /* InsertFence(flags), ret 4 */
+extern void sub_00322F50(void);         /* KickOff, device in edx */
+extern int  xbox_GuestCpuRelease(int kind, uint32_t where);
+extern void xbox_GuestCpuAcquire(void);
+extern void xbox_GuestCpuBlocked(void);
+
+#define D3D_DEVICE_PTR 0x0032E928u
+
+static pthread_mutex_t s_fence_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_fence_cv = PTHREAD_COND_INITIALIZER;
+static int s_fence_waiting;
+static unsigned long s_fence_waits, s_fence_left, s_fence_kicks;
+
+/* For the kick watchdog's freeze report (main.c): whether the title is inside
+ * D3D_BlockOnTime right now, and for which fence. */
+volatile uint32_t g_d3d_block_depth, g_d3d_block_fence;
+
+static int host_fence_wait_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_HOST_FENCE_WAIT");
+        on = !(e && *e == '0');
+        fprintf(stderr, "[D3D] host-side fence wait %s (PUNISHER_HOST_FENCE_WAIT)\n",
+                on ? "on" : "off: the title's own spins");
+    }
+    return on;
+}
+
+/* From the pushbuffer executor, after it stored a semaphore release. */
+void nv2a_pb_fence_written(void)
+{
+    /* The release is stored before the flag is read, and a waiter raises the
+     * flag before it reads the semaphore: one of the two sees the other. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_fence_waiting, __ATOMIC_RELAXED))
+        return;
+    pthread_mutex_lock(&s_fence_mu);
+    pthread_cond_broadcast(&s_fence_cv);
+    pthread_mutex_unlock(&s_fence_mu);
+}
+
+void sub_00323100(void)
+{
+    uint32_t dev, base;
+
+    if (!host_fence_wait_on()) {
+        sub_00323100_gen();
+        return;
+    }
+    /* Registers as the routine leaves them, less the wait. */
+    dev = MEM32(D3D_DEVICE_PTR);
+    base = MEM32(dev + 0x1C28);
+    g_eax = base;
+    g_ecx = MEM32(base + 0x100410) | 0x10000u;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    g_esp += 4;                                             /* ret */
+}
+
+void sub_00322C90(void)
+{
+    uint32_t dev = host_fence_wait_on() ? MEM32(D3D_DEVICE_PTR) : 0;
+
+    g_d3d_block_fence = MEM32(g_esp + 4);
+    __atomic_fetch_add(&g_d3d_block_depth, 1, __ATOMIC_RELAXED);
+
+    if (dev && MEM32(dev + 0x1C20) == 0xFD800000u && MEM32(dev + 0x30)) {
+        uint32_t t = MEM32(g_esp + 4), now;
+        volatile uint32_t *sem, *put = &MEM32(0xFD800040u), *get = &MEM32(0xFD800044u);
+
+        /* Asked about the fence not yet handed out, D3D inserts it (and
+         * kicks) before it waits: so does this, and D3D's own code below
+         * then finds it inserted. */
+        if (t == MEM32(dev + 0x2C)) {
+            PUSH32(g_esp, 0);
+            PUSH32(g_esp, 0x00322CBFu);
+            sub_003229A0();
+        }
+        now = MEM32(dev + 0x2C);
+        sem = &MEM32(MEM32(dev + 0x30));
+#define FENCE_AHEAD() ((uint32_t)(now - t) < (uint32_t)(now - *sem))
+        if (FENCE_AHEAD()) {
+            int held, idle = 0;
+
+            /* Unkicked commands (the fence may be among them), and D3D is
+             * writing to the ring itself (bit 2 of +8: a recording). */
+            if (!(MEM32(dev + 8) & 4u) && (MEM32(dev) & 0x0FFFFFFFu) != *put) {
+                g_edx = dev;
+                PUSH32(g_esp, 0x00322CBFu);
+                sub_00322F50();
+                s_fence_kicks++;
+            }
+            held = xbox_GuestCpuRelease(0 /* XBOX_GUEST_CPU_KERNEL */, 0);
+            xbox_GuestCpuBlocked();
+            pthread_mutex_lock(&s_fence_mu);
+            s_fence_waits++;
+            __atomic_fetch_add(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+            while (FENCE_AHEAD()) {
+                struct timespec ts;
+
+                /* The GPU has nothing left and the fence is still ahead, three
+                 * times running: D3D's to sort out (and the watchdog's). */
+                if (*get == *put) {
+                    if (++idle >= 3) {
+                        s_fence_left++;
+                        break;
+                    }
+                } else {
+                    idle = 0;
+                }
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 1000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+                pthread_cond_timedwait(&s_fence_cv, &s_fence_mu, &ts);
+            }
+            __atomic_fetch_sub(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+            if ((s_fence_waits & (s_fence_waits - 1)) == 0 && s_fence_waits >= 1024)
+                fprintf(stderr, "[D3D] host fence waits: %lu so far, %lu left to D3D, "
+                        "%lu kicked here\n", s_fence_waits, s_fence_left, s_fence_kicks);
+            pthread_mutex_unlock(&s_fence_mu);
+            if (held)
+                xbox_GuestCpuAcquire();
+        }
+#undef FENCE_AHEAD
+    }
+    sub_00322C90_gen();
+    __atomic_fetch_sub(&g_d3d_block_depth, 1, __ATOMIC_RELAXED);
+}
+
+/* ── The title's rumble update: a transfer that never completes ──────────────
+ *
+ * sub_00188900 sends each pad its rumble (XInputSetState into the
+ * XINPUT_FEEDBACK at 0x7CA648 + port * 0x46: dwStatus at +0, hEvent at +4)
+ * and returns 1 only when no port's dwStatus is ERROR_IO_PENDING; pausing,
+ * sub_00023E70 calls it in a loop until it does. A transfer the USB host
+ * model lost (ohci.c had such a race) left the status pending for good, and
+ * the game froze on the pause with the picture still up.
+ *
+ * The race is fixed; this is the net under it. A status that has been pending
+ * for over a second of host time -- a control transfer takes a few
+ * milliseconds -- is completed here as XAPI would have (status 0), once per
+ * occurrence and with a line in the log, so the title goes on and the loss is
+ * still visible. PUNISHER_RUMBLE_TIMEOUT=0 turns it off. */
+extern void sub_00188900_gen(void);
+void sub_00188900(void)
+{
+    static int on = -1;
+    static struct timespec since[4];
+    static int pending[4];
+    static unsigned said;
+    int port;
+
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_RUMBLE_TIMEOUT");
+        on = !(e && *e == '0');
+    }
+    for (port = 0; on && port < 4; port++) {
+        uint32_t fb = 0x007CA648u + (uint32_t)port * 0x46u;
+        struct timespec now;
+
+        if (MEM32(fb) != 0x3E5u) {
+            pending[port] = 0;
+            continue;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!pending[port]) {
+            pending[port] = 1;
+            since[port] = now;
+        } else if ((now.tv_sec - since[port].tv_sec) * 1000L
+                   + (now.tv_nsec - since[port].tv_nsec) / 1000000L > 1000L) {
+            if (said++ < 16)
+                fprintf(stderr, "[XINPUT] rumble transfer on port %d pending for over 1 s "
+                        "(hEvent %08X): completed here\n", port, MEM32(fb + 4));
+            if (said <= 4) {
+                extern void xbox_OhciDebugDump(const char *why);
+                xbox_OhciDebugDump("rumble transfer overdue");
+            }
+            MEM32(fb) = 0;                              /* ERROR_SUCCESS */
+            pending[port] = 0;
+        }
+    }
+    sub_00188900_gen();
+}
+
+/* ── Native D3DX math ────────────────────────────────────────────────────
+ *
+ * sub_002921A6 is D3DXMatrixMultiply(pOut, pM1, pM2), stdcall, ret 12: the
+ * busiest function the title's main thread runs in gameplay (13% of it on
+ * the Snapdragon, every bone and object transform goes through it). Lifted,
+ * each of its 64 multiplies is an x87 stack push, a TLS round trip and a
+ * guest-memory load; here it is 32 loads, the arithmetic and 16 stores.
+ *
+ * The result is the lifted body's, bit for bit: each product rounded by
+ * RECOMP_FP_PC, summed in the order the x87 code sums them,
+ * (p0 + p2) + (p1 + p3), and stored as float. All of M1 and M2 is read
+ * before anything is written, which covers the title's three aliasing cases
+ * (pOut == pM1, pOut == pM2, both) that the original handles by path.
+ * PUNISHER_NATIVE_MATH=0 runs the lifted body instead; =check runs both and
+ * logs any difference. */
+#include <string.h>
+extern void sub_002921A6_gen(void);
+
+static int native_math_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("PUNISHER_NATIVE_MATH");
+        on = !v || !*v ? 1 : *v == '0' ? 0 : strcmp(v, "check") == 0 ? 2 : 1;
+    }
+    return on;
+}
+
+void sub_002921A6(void)
+{
+    uint32_t out, pa, pb;
+    double a[16], b[16];
+    float r[16];
+    int i, j;
+
+    if (!native_math_on()) {
+        sub_002921A6_gen();
+        return;
+    }
+    out = MEM32(g_esp + 4);
+    pa  = MEM32(g_esp + 8);
+    pb  = MEM32(g_esp + 12);
+    for (i = 0; i < 16; i++) {
+        a[i] = MEMF(pa + (uint32_t)i * 4u);
+        b[i] = MEMF(pb + (uint32_t)i * 4u);
+    }
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++) {
+            double p0 = RECOMP_FP_PC(a[i * 4 + 0] * b[0 * 4 + j]);
+            double p1 = RECOMP_FP_PC(a[i * 4 + 1] * b[1 * 4 + j]);
+            double p2 = RECOMP_FP_PC(a[i * 4 + 2] * b[2 * 4 + j]);
+            double p3 = RECOMP_FP_PC(a[i * 4 + 3] * b[3 * 4 + j]);
+            double s02 = RECOMP_FP_PC(p0 + p2);
+            double s13 = RECOMP_FP_PC(p1 + p3);
+            r[i * 4 + j] = (float)RECOMP_FP_PC(s02 + s13);
+        }
+    if (native_math_on() == 2) {
+        /* PUNISHER_NATIVE_MATH=check: run the lifted body too and compare,
+         * bit for bit. It pops the arguments itself. */
+        static unsigned long calls, bad;
+        sub_002921A6_gen();
+        calls++;
+        for (i = 0; i < 16; i++) {
+            float g = MEMF(out + (uint32_t)i * 4u);
+            if (memcmp(&g, &r[i], 4) != 0) {
+                if (bad++ < 20)
+                    fprintf(stderr, "[NATIVE] D3DXMatrixMultiply mismatch "
+                            "[%d] lifted %.9g native %.9g\n", i, g, r[i]);
+                break;
+            }
+        }
+        if ((calls & (calls - 1)) == 0 && calls >= 1024)
+            fprintf(stderr, "[NATIVE] D3DXMatrixMultiply check: %lu calls, "
+                    "%lu mismatched\n", calls, bad);
+        return;
+    }
+    for (i = 0; i < 16; i++)
+        MEMF(out + (uint32_t)i * 4u) = r[i];
+    g_eax = out;          /* returns pOut */
+    g_esp += 16;          /* return address + 3 arguments */
+    g_seh_ebp = g_ebp;    /* as the lifted epilogue leaves it */
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*

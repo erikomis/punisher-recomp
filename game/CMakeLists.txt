@@ -113,6 +113,9 @@ if(ANDROID)
     unset(_types)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gen_dir}/recomp_types.h")
     list(APPEND RECOMP_GEN_OPTIONS "-DRECOMP_GENERATED_CODE=" "-include" "${_regs_types}")
+    # The hand-written overrides include recomp_types.h too.
+    set_source_files_properties(src/recomp_manual.c PROPERTIES
+        COMPILE_OPTIONS "-include;${_regs_types}")
 endif()
 set_source_files_properties(${RECOMP_GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${RECOMP_GEN_OPTIONS}")

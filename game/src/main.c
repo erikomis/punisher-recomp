@@ -121,6 +121,61 @@ static void crash_handler(int sig, siginfo_t *si, void *ucv)
     raise(sig);
 }
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <sys/syscall.h>
+/*
+ * The hardware registers the title touches (APU, AC'97, USB) are trapped:
+ * every access is a SIGSEGV that is decoded and emulated, a few thousand a
+ * second in a cutscene full of voices. On Android the process's SIGSEGV
+ * belongs to ART's signal chain, which handles each one -- signal masks set
+ * and put back, its own fault manager asked first -- before it gets to the
+ * handler above: a fifth of the title's thread in the opening cutscene.
+ *
+ * So the kernel's action for SIGSEGV becomes this, set with the raw system
+ * call underneath the chain (sigaction would only be recorded by it). A
+ * trapped register is answered here; any other fault goes to the action the
+ * chain had installed, exactly as the kernel would have called it, so ART's
+ * own faults and the crash report above are unchanged.
+ * PUNISHER_FAST_SEGV=0 leaves the chain in front.
+ */
+struct punisher_ksigaction {
+    void (*handler)(int, siginfo_t *, void *);
+    unsigned long flags;
+    void (*restorer)(void);
+    uint64_t mask;
+};
+static struct punisher_ksigaction s_chain_segv;
+
+static void fast_segv(int sig, siginfo_t *si, void *ucv)
+{
+    void (*h)(int, siginfo_t *, void *) = s_chain_segv.handler;
+    if (xbox_PosixMmioFault(ucv, (uintptr_t)si->si_addr))
+        return;
+    if ((uintptr_t)h == (uintptr_t)SIG_DFL || (uintptr_t)h == (uintptr_t)SIG_IGN) {
+        signal(sig, SIG_DFL);           /* returning re-faults and dies by it */
+        return;
+    }
+    if (s_chain_segv.flags & SA_SIGINFO) h(sig, si, ucv);
+    else ((void (*)(int))(void *)h)(sig);
+}
+
+static void install_fast_segv(void)
+{
+    struct punisher_ksigaction ksa;
+    const char *v = getenv("PUNISHER_FAST_SEGV");
+    if (v && *v == '0') return;
+    memset(&ksa, 0, sizeof ksa);
+    ksa.handler = fast_segv;
+    ksa.flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    if (syscall(__NR_rt_sigaction, SIGSEGV, &ksa, &s_chain_segv, sizeof(uint64_t)) != 0) {
+        fprintf(stderr, "  [BOOT] fast SIGSEGV path not installed\n");
+        return;
+    }
+    fprintf(stderr, "  [BOOT] trapped registers answered ahead of ART's signal chain "
+            "(PUNISHER_FAST_SEGV=0: off)\n");
+}
+#endif
+
 static void install_crash_handler(void)
 {
     static uint8_t altstack[256 * 1024];
@@ -135,6 +190,9 @@ static void install_crash_handler(void)
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    install_fast_segv();
+#endif
 }
 
 /* ── Boot ─────────────────────────────────────────────────────────────── */

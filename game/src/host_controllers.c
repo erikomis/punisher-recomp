@@ -7,8 +7,8 @@
  * matter: Xbox (One / Series / 360), PlayStation (DualShock 4, DualSense,
  * DualShock 3), Switch Pro and Joy-Con pairs, 8BitDo, Stadia, Luna, MFi and
  * most generic USB/Bluetooth pads all arrive as the same A/B/X/Y layout.
- * This file only sets that layer up well, and is shared by the Mac and the
- * Android hosts.
+ * This file only sets that layer up well, and is shared by the Mac, Android
+ * and Windows hosts.
  *
  *   punisher_controllers_hints()  before SDL_Init
  *   punisher_controllers_init()   after it

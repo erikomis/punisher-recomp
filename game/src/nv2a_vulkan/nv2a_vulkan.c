@@ -62,6 +62,9 @@
 
 #if defined(__ANDROID__)
 #  define VK_USE_PLATFORM_ANDROID_KHR 1
+#elif defined(_WIN32)
+#  include <windows.h>   /* Win32 types used by VK_USE_PLATFORM_WIN32_KHR */
+#  define VK_USE_PLATFORM_WIN32_KHR 1
 #endif
 #include <vulkan/vulkan.h>
 #include <SDL2/SDL.h>
@@ -3182,9 +3185,20 @@ static int device_init(void)
     if (!ext) return 0;
     vkEnumerateInstanceExtensionProperties(NULL, &n, ext);
     {
-        static const char *const surf[] = { "VK_KHR_surface", "VK_KHR_android_surface" };
+        /* SDL's list already names the right one when there is a window;
+         * this is for a window that arrives later. */
+        static const char *const surf[] = {
+            "VK_KHR_surface",
+#if defined(__ANDROID__)
+            "VK_KHR_android_surface",
+#elif defined(_WIN32)
+            "VK_KHR_win32_surface",
+#else
+            "VK_KHR_xcb_surface",
+#endif
+        };
         uint32_t k, j;
-        for (k = 0; k < 2; k++) {
+        for (k = 0; k < sizeof surf / sizeof surf[0]; k++) {
             for (j = 0; j < ni; j++) if (!strcmp(iext[j], surf[k])) break;
             if (j == ni && has_ext(ext, n, surf[k])) iext[ni++] = surf[k];
         }

@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.20)
 # ============================================================================
 # The Punisher (Xbox, USA, TitleID 54510018) - static recompilation
 #
-# Hosts: macOS arm64 (Metal) and Android arm64 (Vulkan). The x86 code of
-# default.xbe is lifted to C by xboxrecomp; this project boots it.
+# Hosts: macOS arm64 (Metal), Android arm64 (Vulkan) and Windows x64 (Vulkan).
+# The x86 code of default.xbe is lifted to C by xboxrecomp; this project boots it.
 #
 # No OpenGL anywhere: the toolkit's D3D8 HLE layer (d3d8_gl.c, OpenGL +
 # libepoxy) is switched off. The Punisher links D3D8LTCG statically, so it
@@ -27,6 +27,13 @@ set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xboxrecomp" CACHE
 
 # OpenGL-backed D3D8 layer off (see the banner).
 set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "D3D8 HLE layer (OpenGL on POSIX)" FORCE)
+if(WIN32)
+    # The toolkit refuses D3D8=OFF on Windows unless the consumer supplies an
+    # xbox_d3d8 target. The Punisher links D3D8LTCG statically and renders
+    # through NV2A/Vulkan, so nothing here calls the D3D8 HLE: an empty
+    # interface target keeps the toolkit's other libraries building.
+    add_library(xbox_d3d8 INTERFACE)
+endif()
 
 # xbox_kernel links OpenSSL::Crypto PUBLIC from inside its own directory;
 # find it here so the imported target is visible to this executable too.
@@ -120,7 +127,7 @@ endif()
 set_source_files_properties(${RECOMP_GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${RECOMP_GEN_OPTIONS}")
 target_compile_options(${PROJECT_NAME} PRIVATE -fno-omit-frame-pointer)
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT WIN32)
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
 endif()
 
@@ -221,4 +228,82 @@ if(ANDROID)
     # every global through the GOT, as if another library could replace
     # them. Nothing does.
     target_link_options(${PROJECT_NAME} PRIVATE -Wl,-Bsymbolic)
+endif()
+
+# ── Windows (MinGW-w64): Vulkan, SDL2 (window, input, audio) ────────────
+#
+# The same front-end as on Android, over the same Vulkan back end. Unlike
+# Android this is a desktop executable, so no TLS register block, no shared
+# library and no JNI. SDL2, glslang and the Vulkan 1.3 SDK come from MSYS2:
+# see docs/WINDOWS_NOTES.md. The toolkit's xiso_vfs is POSIX-only, so the
+# disc's files are read from an extracted game_files\ folder on Windows.
+if(WIN32)
+    find_package(SDL2 REQUIRED)
+    find_package(Threads REQUIRED)
+    # MSYS2 installs the loader as libvulkan.dll.a without a Vulkan SDK layout,
+    # which FindVulkan does not always recognise; fall back to the library.
+    find_package(Vulkan QUIET)
+    if(NOT TARGET Vulkan::Vulkan)
+        find_library(PUNISHER_VULKAN_LIBRARY NAMES vulkan-1 vulkan REQUIRED)
+        add_library(punisher_vulkan INTERFACE)
+        target_include_directories(punisher_vulkan INTERFACE ${Vulkan_INCLUDE_DIRS})
+        target_link_libraries(punisher_vulkan INTERFACE ${PUNISHER_VULKAN_LIBRARY})
+        add_library(Vulkan::Vulkan ALIAS punisher_vulkan)
+    endif()
+
+    set(NV2A_SOURCES
+        src/nv2a_gl/nv2a_vsh.c
+        src/nv2a_gl/nv2a_vsh_interp.c
+        src/nv2a_gl/nv2a_psh.c
+        src/nv2a_gl/nv2a_uniforms.c
+        src/nv2a_gl/nv2a_gl.c
+        src/nv2a_gl/nv2a_shader_cache.c
+        src/nv2a_gl/nv2a_smaa.c)
+    file(GLOB NV2A_VULKAN_SOURCES CONFIGURE_DEPENDS
+        "src/nv2a_vulkan/*.c" "src/nv2a_vulkan/*.cpp")
+    add_library(punisher_nv2a STATIC ${NV2A_SOURCES} ${NV2A_VULKAN_SOURCES})
+    target_include_directories(punisher_nv2a PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/nv2a_gl
+        ${XBOXRECOMP_DIR}/src/d3d
+        ${XBOXRECOMP_DIR}/src/kernel
+        ${XBOXRECOMP_DIR}/src)
+    target_compile_definitions(punisher_nv2a PUBLIC NV2A_GL_USE_NONE=1)
+    target_compile_definitions(punisher_nv2a PRIVATE NV2A_HAVE_VULKAN)
+    target_compile_options(punisher_nv2a PRIVATE -O2 -g -Wno-unused-parameter)
+    # glslang compiles the front-end's GLSL to SPIR-V at run time; Vulkan::Vulkan
+    # is the loader (Vulkan 1.3 for dynamic rendering and extended dynamic state).
+    find_package(glslang CONFIG REQUIRED)
+    # glslang is C++ and winpthreads supplies pthread_*; this executable is
+    # otherwise pure C, so name both runtimes explicitly as on Android.
+    # xbox_kernel is reached through the toolkit's xboxrecomp target (inside
+    # its --start-group/--end-group on MinGW), not directly here: listing it
+    # twice lets CMake hoist it out of that group and breaks the link order.
+    target_link_libraries(punisher_nv2a PUBLIC SDL2::SDL2 Vulkan::Vulkan
+        Threads::Threads glslang::glslang glslang::SPIRV
+        glslang::glslang-default-resource-limits stdc++)
+
+    # Whole archive, for the same reason as on Android: the toolkit reaches
+    # the front-end through weak references only.
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        "$<LINK_LIBRARY:WHOLE_ARCHIVE,punisher_nv2a>")
+
+    # Plain main(), not SDL's WinMain shim: this is a console-style program
+    # with its own pthread event loop, built with MinGW-w64 + Ninja.
+    target_compile_definitions(${PROJECT_NAME} PRIVATE SDL_MAIN_HANDLED)
+    target_sources(${PROJECT_NAME} PRIVATE src/host_window_win.c src/host_controllers.c
+        src/nv2a_glue.c src/win32_d3d8_stubs.c
+        ${XBOXRECOMP_DIR}/src/input/keyboard_sdl.c)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
+    target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 Vulkan::Vulkan Threads::Threads)
+
+    # SDL2.dll and the glslang/Vulkan DLLs must sit beside the executable.
+    # MSYS2's import libraries point into /mingw64/bin, which is on PATH when
+    # run from the MSYS2 shell; copy them for a standalone launch.
+    get_target_property(_punisher_sdl2_type SDL2::SDL2 TYPE)
+    if(_punisher_sdl2_type STREQUAL "SHARED_LIBRARY")
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:SDL2::SDL2>" "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+            VERBATIM)
+    endif()
 endif()

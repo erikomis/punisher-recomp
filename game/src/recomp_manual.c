@@ -46,7 +46,8 @@ typedef void (*recomp_func_t)(void);
 
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
-extern uint32_t g_eax;
+/* Thread-local, as everywhere: recomp_types.h (or recomp_regs.h with
+ * RECOMP_REGS_BLOCK) declares it for any override that needs it. */
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ── Manual function overrides ─────────────────────────────── */

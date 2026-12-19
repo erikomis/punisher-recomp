@@ -43,6 +43,11 @@ if(ANDROID)
     set(PUNISHER_ANDROID_DEPS "$ENV{HOME}/.cache/punisher-android-deps" CACHE PATH
         "Where scripts/android/fetch-deps.sh installed SDL2 and glslang")
     set(SDL2_DIR "${PUNISHER_ANDROID_DEPS}/SDL2/lib/cmake/SDL2" CACHE PATH "" FORCE)
+    # The guest registers in one thread-local block (src/kernel/recomp_regs.h
+    # in the toolkit): in a shared library each thread-local variable is a
+    # call into the dynamic linker, and libmain.so made ~99,000 of them.
+    # For the toolkit and the game alike, so set before add_subdirectory.
+    add_compile_definitions(RECOMP_REGS_BLOCK=1)
 endif()
 
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
@@ -80,8 +85,37 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 # The generated chunks are huge and machine-written: keep their warnings out
 # of the way, and keep frame pointers so a crash report can walk the stack.
+set(RECOMP_GEN_OPTIONS "-w;-fno-omit-frame-pointer")
+if(ANDROID)
+    # RECOMP_REGS_BLOCK: the generated recomp_types.h declares a variable for
+    # each register. A copy without those lines, including recomp_regs.h
+    # instead, is force-included first; the generated header the files then
+    # include themselves is skipped by its own include guard. (After
+    # JetSetRadioFuture-Unleashed's port/CMakeLists.txt, MIT.)
+    set(_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen")
+    file(READ "${_gen_dir}/recomp_types.h" _types)
+    string(REGEX REPLACE "\nextern RECOMP_TLS [A-Za-z0-9_]+ g_[a-z0-9_]+(\\[8\\])?(, g_[a-z0-9_]+)*;[^\n]*"
+           "\n/* (recomp_regs.h) */" _types "${_types}")
+    string(REPLACE "#define RECOMP_TYPES_H\n"
+           "#define RECOMP_TYPES_H\n#include \"${XBOXRECOMP_DIR}/src/kernel/recomp_regs.h\"\n"
+           _types "${_types}")
+    string(FIND "${_types}" "\nextern RECOMP_TLS" _left)
+    string(FIND "${_types}" "src/kernel/recomp_regs.h" _there)
+    if(NOT _left EQUAL -1 OR _there EQUAL -1)
+        message(FATAL_ERROR "recomp_types.h is not laid out as RECOMP_REGS_BLOCK expects "
+                            "(a register it does not know, or no RECOMP_TYPES_H guard)")
+    endif()
+    set(_regs_types "${CMAKE_CURRENT_BINARY_DIR}/gen_regs/recomp_types.h")
+    file(WRITE "${_regs_types}.new" "${_types}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${_regs_types}.new" "${_regs_types}")
+    file(REMOVE "${_regs_types}.new")
+    unset(_types)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gen_dir}/recomp_types.h")
+    list(APPEND RECOMP_GEN_OPTIONS "-DRECOMP_GENERATED_CODE=" "-include" "${_regs_types}")
+endif()
 set_source_files_properties(${RECOMP_GEN_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-w;-fno-omit-frame-pointer")
+    COMPILE_OPTIONS "${RECOMP_GEN_OPTIONS}")
 target_compile_options(${PROJECT_NAME} PRIVATE -fno-omit-frame-pointer)
 if(NOT ANDROID)
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
@@ -156,18 +190,32 @@ if(ANDROID)
     target_link_libraries(punisher_nv2a PUBLIC xbox_kernel SDL2::SDL2)
     if(NV2A_VULKAN_SOURCES)
         # The backend compiles the front-end's GLSL to SPIR-V at run time.
-        find_package(glslang CONFIG REQUIRED
-                     PATHS ${PUNISHER_ANDROID_DEPS}/glslang NO_DEFAULT_PATH)
+        # glslang_DIR, not PATHS: the NDK toolchain re-roots PATHS into its
+        # sysroot.
+        set(glslang_DIR "${PUNISHER_ANDROID_DEPS}/glslang/lib/cmake/glslang"
+            CACHE PATH "" FORCE)
+        find_package(glslang CONFIG REQUIRED)
         target_compile_definitions(punisher_nv2a PRIVATE NV2A_HAVE_VULKAN)
         # glslang is C++: the shared C++ runtime the APK carries for SDL2.
         target_link_libraries(punisher_nv2a PUBLIC vulkan
             glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits
             c++_shared)
     endif()
-    target_link_libraries(${PROJECT_NAME} PRIVATE punisher_nv2a)
+    # Whole archive: the toolkit reaches the front-end only through weak
+    # references (nv2a_gl_enabled, nv2a_gl_method, nv2a_gl_indices), which
+    # do not pull members out of a static library -- without this the CPU
+    # rasteriser ran and nothing reached the screen. (On the Mac, ld64
+    # happens to load them through the Metal window's strong references.)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        "$<LINK_LIBRARY:WHOLE_ARCHIVE,punisher_nv2a>")
 
-    target_sources(${PROJECT_NAME} PRIVATE src/host_android.c src/host_controllers.c
+    target_sources(${PROJECT_NAME} PRIVATE src/host_android.c src/host_android_perf.c src/host_touch.c src/host_controllers.c
         src/nv2a_glue.c)
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
     target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 android log m dl)
+    # Bind libmain.so's own symbols inside it: every call from one lifted
+    # function to another went through the PLT (~125,000 call sites) and
+    # every global through the GOT, as if another library could replace
+    # them. Nothing does.
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,-Bsymbolic)
 endif()

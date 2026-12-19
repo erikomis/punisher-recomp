@@ -237,6 +237,8 @@ int punisher_host_window_main(int (*guest_main)(void))
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
     /* Back button: Xbox BACK through the input layer, not "quit the app". */
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    /* The accelerometer is not a pad: keep it out of the controller list. */
+    SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
     punisher_controllers_hints();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[WINDOW] SDL video unavailable (%s); running headless\n",
@@ -260,6 +262,10 @@ int punisher_host_window_main(int (*guest_main)(void))
     xbox_InputSetMainPump(1);
     xbox_InputSdlInit();
     punisher_controllers_init();
+    {
+        extern void punisher_android_perf_start(void);
+        punisher_android_perf_start();     /* big cores, ADPF */
+    }
     if (!start_guest()) {
         fprintf(stderr, "[WINDOW] cannot start the guest thread\n");
         return 1;

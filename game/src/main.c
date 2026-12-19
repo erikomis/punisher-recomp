@@ -43,8 +43,10 @@
 #define PUNISHER_D3D_DEVICE_PTR 0x0032E928u  /* XDK D3D g_pDevice */
 #define PUNISHER_D3D_BUSY_EVENT 0x1DCCu      /* device+: D3D's GPU-busy KEVENT */
 
+#if !defined(RECOMP_REGS_BLOCK)   /* else xbox_memory_layout.h has them */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 
 extern void xbe_entry_point(void);

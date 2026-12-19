@@ -1,3 +1,80 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index e54497f..c0e910f 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -257,8 +257,12 @@ extern void xbox_IrqNoteUngated(int line);
+ #else
+ #  define APU_TLS __thread
+ #endif
++#if defined(RECOMP_REGS_BLOCK)
++#include "../kernel/recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern APU_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+ extern APU_TLS uint32_t g_fs_base;
++#endif
+ 
+ /* Call the connected service routine while the line is up, from the frame
+  * thread, the way the OHCI model delivers USB interrupts (ohci_call_isr):
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index 5175387..f3346c6 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -48,6 +48,24 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+     pState->dwPacketNumber = kb.dwPacketNumber;
+ }
+ 
++/* On-screen controls (a phone's touch overlay, say) drawn by the host: a
++ * weak hook that adds its buttons and sticks to port 0, after the pad and
++ * the keyboard, by the same rule -- buttons OR, analog keeps the larger,
++ * a stick the overlay is deflecting further wins. Returns non-zero while
++ * the overlay is shown, so port 0 counts as connected with no pad at all. */
++/* The default: no overlay. A weak definition rather than a weak reference,
++ * which Apple's linker refuses when nothing defines it. */
++__attribute__((weak)) int xbox_InputOverlayMerge(XBOX_INPUT_STATE *pState)
++{
++    (void)pState;
++    return 0;
++}
++
++static __attribute__((unused)) int overlay_merge(XBOX_INPUT_STATE *pState)
++{
++    return xbox_InputOverlayMerge(pState);
++}
++
+ /* ======================================================================== */
+ #if defined(_WIN32)
+ /* ====================  XInput backend  ================================== */
+@@ -300,8 +318,16 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     SDL_GameController *c = controller_for_port_locked(dwPort);
+     if (!c) {
+         SDL_UnlockJoysticks();
+-        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
+-            return ERROR_SUCCESS;
++        if (dwPort == 0) {
++            static DWORD packet;
++            int kb = xbox_InputKeyboardPoll(pState);
++            if (!kb) {
++                memset(pState, 0, sizeof *pState);
++                pState->dwPacketNumber = ++packet;
++            }
++            if (overlay_merge(pState) | kb)
++                return ERROR_SUCCESS;
++        }
+         return ERROR_DEVICE_NOT_CONNECTED;
+     }
+ 
+@@ -348,8 +374,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+     SDL_UnlockJoysticks();
+ 
+-    if (dwPort == 0)
++    if (dwPort == 0) {
+         keyboard_merge(pState);
++        overlay_merge(pState);
++    }
+     return ERROR_SUCCESS;
+ }
+ 
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
 index 84634eb..4f96656 100644
 --- a/src/kernel/CMakeLists.txt
@@ -46,10 +123,29 @@ index 1259d2e..6dd0de8 100644
  NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(ULONG Count, PVOID Objects[], ULONG WaitType, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
  
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..d395cf0 100644
+index 2c61727..eab80b8 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
-@@ -2031,6 +2031,60 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+@@ -50,10 +50,18 @@
+  * xbox_memory_layout.h and must match the definitions there -- a plain extern
+  * here binds to the TLS template rather than the calling thread's copy, which
+  * reads as every register being zero. */
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++#endif
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
+ /* Dispatch table lookup (for function pointer args) */
+@@ -2031,6 +2039,60 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
      return h;
  }
  
@@ -110,7 +206,7 @@ index 2c61727..d395cf0 100644
  /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
  static void bridge_KeSetEvent(void)
  {
-@@ -2079,9 +2133,11 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2079,9 +2141,11 @@ static void bridge_KeWaitForSingleObject(void)
          int type;
          HANDLE ge = ke_guest_event_prepare(object, &type);
          if (ge) {
@@ -143,6 +239,68 @@ index 398ae5e..8fce36a 100644
  /* ====================  POSIX backend  =================================== */
  /* ======================================================================== */
  
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+index 38aeeaf..1d4c990 100644
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -52,7 +52,11 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
+  * critical section, blocked against the thread that held it, and the title
+  * froze with IRQL raised on the blocked thread. Every change of
+  * g_current_irql is published here. */
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ /* The offset lifted code adds to every guest address; host code that reads
+  * guest memory on its behalf uses the same one. */
+ extern ptrdiff_t g_xbox_mem_offset;
+@@ -133,7 +137,11 @@ static struct {
+     void *ra;
+     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
+ } s_holders[IRQL_HOLDERS];
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ 
+ static void irql_holder_add(void *ra)
+ {
+@@ -476,6 +484,9 @@ static void irq_note_wait(int line, uint64_t posted_ns)
+  * keeps in these across a call is put back. g_fs_base stays: the
+  * routine runs on the holder's TIB, as on the console's one CPU (a device
+  * model's thread as holder: see irq_release_point). */
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp;
+ extern RECOMP_TLS uint32_t g_seh_ebp, g_eflags;
+ extern RECOMP_TLS int g_df, g_fp_top, g_fp_cmp;
+@@ -485,6 +496,7 @@ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+ extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
++#endif
+ 
+ typedef struct {
+     uint32_t eax, ecx, edx, ebx, esi, edi, ebp, esp, seh_ebp, eflags;
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index 79a2715..eec7f71 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -427,7 +427,11 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
+  * pointer does not. */
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+ 
+ /* A guest backtrace, printed where the guest is standing.
 diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
 index 87788ed..7395024 100644
 --- a/src/kernel/nv2a_backend.h
@@ -375,8 +533,133 @@ index a339477..d999be0 100644
                  s_in_call = 0;
                  s_get = put, s_pend_left = 0;
                  break;
+diff --git a/src/kernel/recomp_regs.h b/src/kernel/recomp_regs.h
+new file mode 100644
+index 0000000..dfcfe05
+--- /dev/null
++++ b/src/kernel/recomp_regs.h
+@@ -0,0 +1,102 @@
++/*
++ * recomp_regs.h -- the guest's registers in one thread-local block
++ * (RECOMP_REGS_BLOCK; on for Android builds).
++ *
++ * After JetSetRadioFuture-Unleashed's src/kernel/recomp_regs.h (MIT).
++ *
++ * Each register is a thread-local variable of its own everywhere else. In an
++ * executable that costs nothing: the linker knows every one's distance from
++ * the thread pointer. On Android the game is a shared library that Java
++ * loads, and there each thread-local variable's address is asked of the
++ * dynamic linker at run time -- a TLS descriptor, a call through a pointer to
++ * a resolver -- once per variable per function. The Punisher's libmain.so
++ * held some 99,000 of those calls. In one block it is one call a function;
++ * the rest are offsets.
++ *
++ * The names stay: g_eax and the others are macros onto the block's fields,
++ * called r_* because the generated code's own names for the registers (eax,
++ * esp...) are macros too. Every place that declares a register variable
++ * includes this instead when RECOMP_REGS_BLOCK is set; the generated
++ * recomp_types.h is given a copy without its declarations by the game's
++ * CMakeLists.txt.
++ */
++#ifndef RECOMP_REGS_H
++#define RECOMP_REGS_H
++#if defined(RECOMP_REGS_BLOCK)
++
++#include <stdint.h>
++
++/* As in xbox_memory_layout.h and recomp_types.h, whichever comes first. */
++#ifndef RECOMP_MMX_DEFINED
++#define RECOMP_MMX_DEFINED
++typedef union RecompMmx {
++    int8_t   b[8];
++    uint8_t  ub[8];
++    int16_t  w[4];
++    uint16_t uw[4];
++    int32_t  d[2];
++    uint32_t ud[2];
++    uint64_t q;
++} RecompMmx;
++#endif
++#ifndef RECOMP_XMM_DEFINED
++#define RECOMP_XMM_DEFINED
++typedef union RecompXmm {
++    float    f[4];
++    double   d[2];
++    uint32_t u[4];
++    int32_t  i[4];
++    uint64_t q[2];
++} RecompXmm;
++#endif
++
++struct RecompRegs {
++    /* The first cache line: what nearly every function touches. */
++    uint32_t  r_eax, r_ecx, r_edx, r_esp, r_ebx, r_esi, r_edi, r_ebp;
++    uint32_t  r_seh_ebp, r_fs_base;
++    int       r_fp_top, r_fp_cmp, r_df;
++    uint32_t  r_eflags, r_mxcsr;
++    uint16_t  r_fp_control_word, r_fp_cc;
++    double    r_fp_stack[8];
++    RecompXmm r_xmm[8];
++    RecompMmx r_mm[8];
++};
++extern __thread struct RecompRegs g_recomp_regs __attribute__((aligned(64)));
++
++#define g_eax             (g_recomp_regs.r_eax)
++#define g_ecx             (g_recomp_regs.r_ecx)
++#define g_edx             (g_recomp_regs.r_edx)
++#define g_esp             (g_recomp_regs.r_esp)
++#define g_ebx             (g_recomp_regs.r_ebx)
++#define g_esi             (g_recomp_regs.r_esi)
++#define g_edi             (g_recomp_regs.r_edi)
++#define g_ebp             (g_recomp_regs.r_ebp)
++#define g_seh_ebp         (g_recomp_regs.r_seh_ebp)
++#define g_fs_base         (g_recomp_regs.r_fs_base)
++#define g_fp_top          (g_recomp_regs.r_fp_top)
++#define g_fp_cmp          (g_recomp_regs.r_fp_cmp)
++#define g_df              (g_recomp_regs.r_df)
++#define g_eflags          (g_recomp_regs.r_eflags)
++#define g_mxcsr           (g_recomp_regs.r_mxcsr)
++#define g_fp_control_word (g_recomp_regs.r_fp_control_word)
++#define g_fp_cc           (g_recomp_regs.r_fp_cc)
++#define g_fp_stack        (g_recomp_regs.r_fp_stack)
++#define g_xmm0            (g_recomp_regs.r_xmm[0])
++#define g_xmm1            (g_recomp_regs.r_xmm[1])
++#define g_xmm2            (g_recomp_regs.r_xmm[2])
++#define g_xmm3            (g_recomp_regs.r_xmm[3])
++#define g_xmm4            (g_recomp_regs.r_xmm[4])
++#define g_xmm5            (g_recomp_regs.r_xmm[5])
++#define g_xmm6            (g_recomp_regs.r_xmm[6])
++#define g_xmm7            (g_recomp_regs.r_xmm[7])
++#define g_mm0             (g_recomp_regs.r_mm[0])
++#define g_mm1             (g_recomp_regs.r_mm[1])
++#define g_mm2             (g_recomp_regs.r_mm[2])
++#define g_mm3             (g_recomp_regs.r_mm[3])
++#define g_mm4             (g_recomp_regs.r_mm[4])
++#define g_mm5             (g_recomp_regs.r_mm[5])
++#define g_mm6             (g_recomp_regs.r_mm[6])
++#define g_mm7             (g_recomp_regs.r_mm[7])
++
++#endif /* RECOMP_REGS_BLOCK */
++#endif /* RECOMP_REGS_H */
+diff --git a/src/kernel/recomp_trace.c b/src/kernel/recomp_trace.c
+index 0b2d723..abaa053 100644
+--- a/src/kernel/recomp_trace.c
++++ b/src/kernel/recomp_trace.c
+@@ -18,8 +18,12 @@
+ 
+ #include "xbox_memory_layout.h"
+ 
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* A run that recurses produces trace lines without limit, and the useful
+  * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..327c2f1 100644
+index 36739a1..a79b84b 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -274,6 +274,24 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
@@ -404,7 +687,99 @@ index 36739a1..327c2f1 100644
  /* Map a view of `mapping` at a fixed host address. On Windows, inside the
   * reserved window, the view replaces the placeholder there. Elsewhere this is
   * the MapViewOfFileEx call it always was. */
-@@ -2907,7 +2925,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -1976,7 +1994,19 @@ uint32_t g_xbox_code_hi = 0;
+ /* Global registers for recompiled code (via recomp_types.h) */
+ /* Each guest thread's TIB. The first thread uses the one the loader built;
+  * a spawned thread gets its own from xbox_AllocThreadTib(). */
++#if defined(RECOMP_REGS_BLOCK)
++/* Every guest register, in one variable (recomp_regs.h): the same starting
++ * values as the variables they are elsewhere, each explained where it is. */
++__thread struct RecompRegs g_recomp_regs __attribute__((aligned(64))) = {
++    .r_fs_base = XBOX_TIB_MAIN,
++    .r_fp_control_word = 0x037Fu,
++    .r_mxcsr = 0x1F80u,
++    .r_fp_cc = 0x4000,
++    .r_eflags = 0x00000202u,
++};
++#else
+ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
++#endif
+ 
+ /* The shape of the TLS block the loader built, so a new thread can be
+  * given one just like it: where the initialised image data starts, how
+@@ -1984,8 +2014,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+  * at is. Zero total means the image had no TLS directory. */
+ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
+ 
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
+ RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
++#endif
+ 
+ #ifdef RECOMP_ABI_CHECK
+ /* Report a lifted function that returned without restoring ebx/esi/edi.
+@@ -2047,9 +2079,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+ #endif
+ 
+ /* SEH frame pointer bridge (see recomp_types.h for explanation) */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS uint32_t g_seh_ebp = 0;
+ RECOMP_TLS double g_fp_stack[8];
+ RECOMP_TLS int g_fp_top = 0;
++#endif
+ 
+ /* Set once at startup. The generated code reads it at the ret of every
+  * --force-return function, so it has to be cheap and it has to default to
+@@ -2058,6 +2092,7 @@ RECOMP_TLS int g_fp_top = 0;
+ int g_force_return = 0;
+ /* x87 control and status. The reset default masks every exception and
+  * rounds to nearest, which is what the CRT expects before _control87. */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
+ RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
+ RECOMP_TLS int g_fp_cmp = 0;
+@@ -2066,6 +2101,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+ /* Defined below, with the other guest registers. */
+ extern RECOMP_TLS uint32_t g_ebp;
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* ---- non-local jumps ---------------------------------------------------
+  *
+@@ -2769,13 +2805,17 @@ void xbox_WatchdogStart(void)
+ }
+ 
+ /* SSE. 128 bits of architectural state, per-thread like the rest. */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
+ RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#endif
+ /* Last frame established by `mov ebp, esp`. Read by frameless functions
+  * that address their caller's frame through ebp. */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS uint32_t g_ebp = 0;
++#endif
+ 
+ /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
+  * ABI's resting state and what almost every one of them does -- so this is
+@@ -2784,10 +2824,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
+  * `std; repne scasb`, and memmove goes backwards when its regions overlap the
+  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
+  * in different lifted bodies of the same guest routine. */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS int g_df = 0;
++#endif
+ /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
+  * always set and IF is on, as in any guest thread the kernel schedules. */
++#if !defined(RECOMP_REGS_BLOCK)
+ RECOMP_TLS uint32_t g_eflags = 0x00000202u;
++#endif
+ 
+ /* ICALL trace ring buffer */
+ volatile uint32_t g_icall_trace[16] = {0};
+@@ -2907,7 +2951,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
           * instead. Each fixed window is carved out of the span as it is
           * mapped, and guest_vmem's range is handed over just before
           * guest_vmem_init. Off by default; the stock span is unchanged. */
@@ -413,6 +788,22 @@ index 36739a1..327c2f1 100644
              g_span_size = (size_t)1 << 32;
              g_span_whole_window = 1;
          }
+diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
+index 60f52db..3154bf8 100644
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -457,7 +457,11 @@ extern uint32_t g_xbox_stack_size;
+  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
+  * it. */
+ #define XBOX_TIB_MAIN       0x00004000
++#if defined(RECOMP_REGS_BLOCK)
++#include "recomp_regs.h"     /* every guest register, in one variable */
++#else
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ #define XBOX_FS_BASE        g_fs_base
+ 
+ #define XBOX_STACK_BASE     g_xbox_stack_base
 diff --git a/src/kernel/xiso_vfs.c b/src/kernel/xiso_vfs.c
 new file mode 100644
 index 0000000..01a268e
@@ -958,6 +1349,24 @@ index deeb2c2..e02c90b 100644
  #else
      explicit_bzero(ptr, cnt);
  #endif
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 94c6b17..c4b4807 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -59,9 +59,13 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+ #else
+ #  define OHCI_TLS __thread
+ #endif
++#if defined(RECOMP_REGS_BLOCK)
++#include "../kernel/recomp_regs.h"   /* every guest register, in one variable */
++#else
+ extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
+ extern OHCI_TLS uint32_t g_fs_base;
++#endif
+ extern uint32_t xbox_AllocThreadTib(void);
+ 
+ /* The vector XPP takes for USB0. HalGetInterruptVector(1) returns 1 here, and
 diff --git a/tools/recomp/test_flag_join_backedge.py b/tools/recomp/test_flag_join_backedge.py
 index a205bc2..8a50ca9 100644
 --- a/tools/recomp/test_flag_join_backedge.py

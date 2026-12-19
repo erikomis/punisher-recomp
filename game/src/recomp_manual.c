@@ -139,6 +139,8 @@ static pthread_mutex_t s_fence_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_fence_cv = PTHREAD_COND_INITIALIZER;
 static int s_fence_waiting;
 static unsigned long s_fence_waits, s_fence_left, s_fence_kicks;
+static uint64_t s_fence_wait_ns, s_fence_win_t0;
+static unsigned long s_fence_win_waits;
 
 /* For the kick watchdog's freeze report (main.c): whether the title is inside
  * D3D_BlockOnTime right now, and for which fence. */
@@ -210,6 +212,7 @@ void sub_00322C90(void)
 #define FENCE_AHEAD() ((uint32_t)(now - t) < (uint32_t)(now - *sem))
         if (FENCE_AHEAD()) {
             int held, idle = 0;
+            uint64_t wait_t0;
 
             /* Unkicked commands (the fence may be among them), and D3D is
              * writing to the ring itself (bit 2 of +8: a recording). */
@@ -224,6 +227,8 @@ void sub_00322C90(void)
             pthread_mutex_lock(&s_fence_mu);
             s_fence_waits++;
             __atomic_fetch_add(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+            { struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+              wait_t0 = (uint64_t)t0.tv_sec * 1000000000ull + (uint64_t)t0.tv_nsec; }
             while (FENCE_AHEAD()) {
                 struct timespec ts;
 
@@ -243,6 +248,20 @@ void sub_00322C90(void)
                 pthread_cond_timedwait(&s_fence_cv, &s_fence_mu, &ts);
             }
             __atomic_fetch_sub(&s_fence_waiting, 1, __ATOMIC_SEQ_CST);
+            /* How long the title stood waiting for the GPU, said every ten
+             * seconds: most of a frame means the pushbuffer's walk is what
+             * the frame waits on; little means the title's own work is. */
+            { struct timespec t1; uint64_t n;
+              clock_gettime(CLOCK_MONOTONIC, &t1);
+              n = (uint64_t)t1.tv_sec * 1000000000ull + (uint64_t)t1.tv_nsec;
+              s_fence_wait_ns += n - wait_t0; s_fence_win_waits++;
+              if (!s_fence_win_t0) s_fence_win_t0 = n;
+              if (n - s_fence_win_t0 >= 10000000000ull) {
+                  fprintf(stderr, "[D3D] fence: %.1f waits/s, %.1f ms/s waiting for the GPU\n",
+                          s_fence_win_waits * 1e9 / (double)(n - s_fence_win_t0),
+                          s_fence_wait_ns * 1e3 / (double)(n - s_fence_win_t0));
+                  s_fence_win_t0 = n; s_fence_wait_ns = 0; s_fence_win_waits = 0;
+              } }
             if ((s_fence_waits & (s_fence_waits - 1)) == 0 && s_fence_waits >= 1024)
                 fprintf(stderr, "[D3D] host fence waits: %lu so far, %lu left to D3D, "
                         "%lu kicked here\n", s_fence_waits, s_fence_left, s_fence_kicks);

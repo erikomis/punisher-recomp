@@ -3889,11 +3889,17 @@ static uint32_t surface_texture_for(const TexStage *t, float *sx, float *sy, int
  * most of a frame's lookups, and timing each was two clock reads for every
  * texture of every draw. */
 static double g_tex_make_t0;
+/* What the last lookup hashed, for the repeated draws (see g_rd): they hash
+ * the same bytes again and take the whole path if the answer has moved. */
+typedef struct { int ok; uint32_t color, bytes, hash, paln; int bias;
+                 const uint8_t *src; const uint32_t *pal; } TexProbe;
+static TexProbe g_tex_probe;
 static uint32_t upload_texture(const TexStage *t)
 {
     uint32_t r; PROF_T0();
     g_prof.n_tex_lookup++;
     g_tex_make_t0 = 0.0;
+    g_tex_probe.ok = 0;
     r = upload_texture_inner(t);
     if (g_tex_make_t0 > 0.0) g_hf.tex_s += mono_now() - g_tex_make_t0;
     PROF_ADD(tex);
@@ -4263,6 +4269,9 @@ static uint32_t upload_texture_inner(const TexStage *t)
           for (k = 0; k < n; k++) sum += g_dec_palette[k] * pw[n - 1 - k];
           hash = hash * pw[n] + sum; }
     }
+    g_tex_probe.ok = 1; g_tex_probe.color = t->color; g_tex_probe.bytes = bytes;
+    g_tex_probe.bias = g_upload_bias_bg; g_tex_probe.src = src; g_tex_probe.hash = hash;
+    g_tex_probe.pal = g_dec_palette; g_tex_probe.paln = g_dec_palette_n;
     key = (t->offset ^ (w << 16) ^ (h << 4) ^ t->color) * 2246822519u;
     for (i = 0; i < TEX_CACHE; i++) {
         uint32_t k = (key + i) % TEX_CACHE;
@@ -5889,6 +5898,56 @@ static int texgen_note(uint32_t n)
     return skip == 2 ? (int)(S.frames & 1u) : skip;
 }
 
+/*
+ * Repeated draws.
+ *
+ * Three draws in four of this kind of title arrive with nothing between them
+ * and the draw before but their own geometry: array addresses, begin/end,
+ * indices. The program, every uniform, the textures and the render state
+ * such a draw would send are the ones just sent, and finding that out the
+ * long way was a third of the thread that walks the pushbuffer. So a draw
+ * that follows a complete one with no other method in between -- same
+ * primitive type, same flip, arrays not inline -- sends its vertices and is
+ * drawn.
+ *
+ * What breaks the chain: any method but those (state, a vertex format, a
+ * constant, a clear, a flip, a semaphore), an array switched on or off, a
+ * draw that sampled a surface or took the widescreen path, and a texture
+ * whose sampled bytes or palette no longer hash to what the complete draw
+ * saw (the same check a lookup makes).
+ *
+ * On for the Vulkan device, where the walk is what limits the frame rate;
+ * RECOMP_GL_REPEAT_DRAWS=1 turns it on anywhere, =0 off. The switches that
+ * examine single draws inside the skipped part (tints, the pass trace, the
+ * depth census) see only the complete draws while it is on.
+ */
+static int g_rd_on = -1;
+static int g_rd_dirty = 1;          /* a method that is not geometry has arrived */
+static struct {
+    int      valid, slot, ntex;
+    uint32_t prim, flips, frames;
+    TexProbe tex[4];
+} g_rd;
+static unsigned long g_rd_taken, g_rd_full;
+static int rd_textures_same(void)
+{
+    static uint32_t pw[257];
+    int i;
+    uint32_t k;
+    if (!pw[0]) { pw[0] = 1; for (k = 1; k <= 256; k++) pw[k] = pw[k - 1] * 31u; }
+    for (i = 0; i < g_rd.ntex; i++) {
+        const TexProbe *p = &g_rd.tex[i];
+        uint32_t hash = tex_sample(p->color, p->src, p->bytes, p->bias);
+        if (p->pal) {
+            uint32_t sum = 0, n = p->paln;
+            for (k = 0; k < n; k++) sum += p->pal[k] * pw[n - 1 - k];
+            hash = hash * pw[n] + sum;
+        }
+        if (hash != p->hash) return 0;
+    }
+    return 1;
+}
+
 static void do_draw_body(void);
 /*
  * RECOMP_GL_REPEATS=1: how many draws repeat the one before -- no method
@@ -5915,8 +5974,10 @@ static void rep_draw(void)
     g_rep_other = g_rep_changed = 0;
     if (S.flips >= g_rep_flip0 + 600) {
         fprintf(stderr, "  [GL] repeats: of %llu draws in 600 flips, %llu had no state method before them and "
-                "%llu only methods that wrote a value already there\n", (unsigned long long)g_rep_draws,
-                (unsigned long long)g_rep_nometh, (unsigned long long)g_rep_samevals);
+                "%llu only methods that wrote a value already there; %lu taken as repeats, %lu in full\n",
+                (unsigned long long)g_rep_draws, (unsigned long long)g_rep_nometh,
+                (unsigned long long)g_rep_samevals, g_rd_taken, g_rd_full);
+        g_rd_taken = g_rd_full = 0;
         g_rep_draws = g_rep_nometh = g_rep_samevals = 0; g_rep_flip0 = S.flips;
     }
 }
@@ -5951,6 +6012,7 @@ static void do_draw_body(void)
      * path, vbuf. */
     uint32_t vc_vb = 0;
     int      vc_i32 = 0, vc_seq = 0, wide2d = 0;
+    int      rd = 0, rd_surf = 0;   /* a repeated draw (g_rd); a stage sampled a surface */
 
     if (!g_ready || !S.prim) return;
     surface_sync();
@@ -6094,7 +6156,21 @@ static void do_draw_body(void)
       if (sk && S.xf_mode == NV2A_XF_MODE_FIXED && S.ff_lighting
           && (sk == 1 || (S.frames & 1u))) return; }
 
-    slot = program_for_current();
+    if (g_rd_on < 0) {
+        const char *v = getenv("RECOMP_GL_REPEAT_DRAWS");
+        g_rd_on = v ? (*v != '0') : (G->lang == NV2A_LANG_VK);
+        if (g_rd_on) fprintf(stderr, "  [GL] repeated draws: skipping the unchanged state "
+                             "(RECOMP_GL_REPEAT_DRAWS=0: off)\n");
+    }
+    rd = g_rd_on && !g_rd_dirty && g_rd.valid && !inl && S.prim == g_rd.prim
+      && S.flips == g_rd.flips && S.frames == g_rd.frames
+      && g_rd.slot >= 0 && g_cur_slot == g_rd.slot && rd_textures_same();
+    if (rd) { slot = g_rd.slot; g_rd_taken++; }
+    else {
+        g_rd.valid = 0;
+        g_rd_full++;
+        slot = program_for_current();
+    }
     if (slot < 0) { g_drop[DROP_NOPROG]++; return; }
 
     /* RECOMP_GL_ONLY_A0=1 draws only the batches that pick their transform
@@ -6603,6 +6679,12 @@ static void do_draw_body(void)
       }
       PROF_ADD(vbo); }
 
+    /* The squeeze is decided from this draw's own vertices, and the shift and
+     * the 2D path change uniforms: a repeat that lands on any of them takes
+     * the long way (same program, so the slot above still holds). */
+    if (rd && !wide2d && !g_wide_squeeze && g_wide_shift == 0.0f) goto rd_same_state;
+    if (rd) { rd = 0; g_rd.valid = 0; g_rd_taken--; g_rd_full++; }
+    g_rd.ntex = 0;
     if (g_cur_slot != slot) {
         g_prof.n_prog_switch++;
         G->prog_use(g_pcache[slot].prog);
@@ -7113,11 +7195,14 @@ static void do_draw_body(void)
 
             if (S.psh.tex_bound[st]) {
                 tex = surface_texture_for(&S.tex[st], &sx, &sy, &sslot);
+                if (tex) rd_surf = 1;
                 if (!tex) {
                     sx = sy = 1.0f;
                     g_upload_bias_bg = (S.psh.tex_signed[st] & 0x10) != 0;
                     tex = upload_texture(&S.tex[st]);
                     g_upload_bias_bg = 0;
+                    if (g_tex_probe.ok && g_rd.ntex < 4) g_rd.tex[g_rd.ntex++] = g_tex_probe;
+                    else rd_surf = 1;       /* not looked up the usual way: no repeats */
                     if (tex && !fmt_is_swz(S.tex[st].color)
                             && !fmt_is_dxt(S.tex[st].color)) {
                         sx = 1.0f / (float)S.tex[st].width;
@@ -7431,6 +7516,13 @@ static void do_draw_body(void)
         g_draw_rs = rs;
         G->state(&rs);
     }
+    /* A complete draw: the next may repeat it (g_rd). */
+    if (g_rd_on && !inl && !rd_surf && !wide2d && !g_wide_squeeze && g_wide_shift == 0.0f) {
+        g_rd.valid = 1; g_rd.slot = slot; g_rd.prim = S.prim;
+        g_rd.flips = S.flips; g_rd.frames = S.frames;
+        g_rd_dirty = 0;
+    }
+    rd_same_state: ;
 
     if (inl) S.draws_inline++; else S.draws_array++;
     S.draws_xf[S.xf_mode & 3]++;
@@ -11893,6 +11985,7 @@ void nv2a_gl_constants(uint32_t method, const uint32_t *p, uint32_t n, int nonin
         return;
     }
     if (!n || !nv2a_gl_enabled() || g_failed) return;
+    g_rd_dirty = 1;
     if (g_rep_on > 0) g_rep_other++;
     load = S.const_load; sub = S.const_sub;
     for (i = 0; i < n; i++) {
@@ -11914,6 +12007,14 @@ void nv2a_gl_method(uint32_t method, uint32_t param)
     if (g_rep_on) {
         if (g_rep_on < 0) g_rep_on = getenv("RECOMP_GL_REPEATS") ? 1 : 0;
         if (g_rep_on) rep_method(method, param);
+    }
+    /* Anything but a draw's own geometry ends a run of repeated draws (g_rd);
+     * so does an array address that turns an array on or off. */
+    { uint32_t m = method & 0x1FFCu;
+      if (m >= M_SET_VERTEX_ARRAY_OFFSET && m < M_SET_VERTEX_ARRAY_OFFSET + 0x40) {
+          if ((param != 0) != (S.attr[(m - M_SET_VERTEX_ARRAY_OFFSET) / 4].offset != 0)) g_rd_dirty = 1;
+      } else if (m != M_SET_BEGIN_END && !(m >= M_ARRAY_ELEMENT16 && m < M_ARRAY_ELEMENT16 + 0x20))
+          g_rd_dirty = 1;
     }
     methval_note(method, param);
     methtrace_note(method, param);

@@ -1,6 +1,8 @@
 package io.github.erikomis.punisher;
 
 import android.os.Bundle;
+import android.util.Log;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -33,8 +35,10 @@ public class PunisherActivity extends SDLActivity {
         // A game played with a pad: the screen must not dim under it.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemBars();
+        Map<String, String> env = readEnv();
+        preferDisplayRate(env.get("PUNISHER_DISPLAY_HZ"));
         if (mLayout != null) {
-            touch = new TouchControls(this, readEnv());
+            touch = new TouchControls(this, env);
             mLayout.addView(touch, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -45,6 +49,42 @@ public class PunisherActivity extends SDLActivity {
         if (touch != null)
             touch.release();
         super.onDestroy();
+    }
+
+    /* PUNISHER_DISPLAY_HZ=60 asks the display for its 60 Hz mode at the same
+     * resolution while the game runs: the title presents 60 frames a second,
+     * and a 120 Hz panel refreshing twice per frame costs the screen and the
+     * compositor power, which on a tablet is heat. Off by default: below
+     * 60 fps a 120 Hz panel shows each frame for 16.7 or 25 ms where a 60 Hz
+     * one shows 16.7 or 33 ms, so it is the smoother of the two until the
+     * game holds 60. Unset or 0 leaves the system's choice. */
+    private void preferDisplayRate(String want) {
+        float hz;
+        try {
+            hz = want == null ? 0f : Float.parseFloat(want.trim());
+        } catch (NumberFormatException e) {
+            hz = 0f;
+        }
+        if (hz <= 0f)
+            return;
+        Display d = getWindowManager().getDefaultDisplay();
+        Display.Mode cur = d.getMode(), best = null;
+        for (Display.Mode m : d.getSupportedModes()) {
+            if (m.getPhysicalWidth() != cur.getPhysicalWidth()
+                    || m.getPhysicalHeight() != cur.getPhysicalHeight())
+                continue;
+            if (best == null || Math.abs(m.getRefreshRate() - hz) < Math.abs(best.getRefreshRate() - hz))
+                best = m;
+        }
+        if (best == null || Math.abs(best.getRefreshRate() - hz) > 1f) {
+            Log.i("Punisher", "display: no " + hz + " Hz mode, staying at " + cur.getRefreshRate());
+            return;
+        }
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.preferredDisplayModeId = best.getModeId();
+        getWindow().setAttributes(lp);
+        Log.i("Punisher", "display: asked for mode " + best.getModeId() + " ("
+                + best.getRefreshRate() + " Hz), was " + cur.getRefreshRate() + " Hz");
     }
 
     /* env.txt in the files folder, the same file the native side reads:

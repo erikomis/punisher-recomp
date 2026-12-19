@@ -1,0 +1,13 @@
+# Build output and generated code (regenerate with the pipeline)
+game/build/
+game/src/recomp/gen/
+.venv/
+# Game files: never commit anything from the disc
+game_files/
+*.iso
+*.xbe
+# Toolkit clone (our changes live in patches/)
+third_party/
+# Run logs and OS clutter
+*.log
+.DS_Store

@@ -12001,9 +12001,81 @@ void nv2a_gl_constants(uint32_t method, const uint32_t *p, uint32_t n, int nonin
     S.consts_since_geom = 1;
 }
 
+/* NV097_SET_BEGIN_END: a begin opens a batch, an end draws it. */
+static void gl_begin_end(uint32_t param)
+{
+    if (param) {
+        S.prim = param;
+        S.idx_count = 0;
+        S.inline_count = 0;
+        S.draw_count = 0;
+        S.consts_since_geom = 0;
+        S.arrays_since_geom = 0;
+        g_imm_n = 0;
+        g_imm_dropped = 0;
+    } else {
+        ensure_ready();
+        /* No array or inline vertices, but some sent one at a time. */
+        if (g_imm_n && !S.idx_count && !S.inline_count) imm_draw();
+        else do_draw();
+        S.prim = 0;
+        S.idx_count = 0;
+        S.inline_count = 0;
+        g_imm_n = 0;
+    }
+}
+
+static void gl_method_body(uint32_t method, uint32_t param);
+
+/*
+ * The way in for every method.
+ *
+ * Most of the methods a frame sends are a draw's own geometry: array
+ * addresses, begin/end, index words. They used to walk a hundred range tests
+ * to reach their cases, inside a function whose frame is large enough that
+ * entering and leaving it was an eighth of its time. So those four are
+ * answered here, in a small function, and the rest go to the body as before.
+ *
+ * The switches that watch every method (RECOMP_GL_REPEATS, RECOMP_GL_METHVAL,
+ * RECOMP_GL_METHTRACE) send everything to the body, where they live;
+ * RECOMP_GL_FAST_METHODS=0 does the same.
+ */
 void nv2a_gl_method(uint32_t method, uint32_t param)
 {
+    static int fast = -1;
     if (!nv2a_gl_enabled() || g_failed) return;
+    if (fast < 0) {
+        const char *v = getenv("RECOMP_GL_FAST_METHODS");
+        fast = !(v && *v == '0') && !getenv("RECOMP_GL_REPEATS")
+            && !getenv("RECOMP_GL_METHVAL") && !getenv("RECOMP_GL_METHTRACE");
+    }
+    if (fast && S.const_attr_init) {
+        if (method >= M_SET_VERTEX_ARRAY_OFFSET && method < M_SET_VERTEX_ARRAY_OFFSET + 0x40) {
+            Attr *a = &S.attr[(method - M_SET_VERTEX_ARRAY_OFFSET) / 4];
+            if ((param != 0) != (a->offset != 0)) g_rd_dirty = 1;
+            if (a->offset != param) { S.arrays_since_geom = 1; a->offset = param; }
+            return;
+        }
+        if (method == M_ARRAY_ELEMENT16) {
+            split_batch_if_state_moved();
+            if (S.idx_count + 2 <= MAX_INDICES) {
+                S.idx[S.idx_count++] = param & 0xFFFF;
+                S.idx[S.idx_count++] = param >> 16;
+            }
+            return;
+        }
+        if (method == M_ARRAY_ELEMENT32) {
+            split_batch_if_state_moved();
+            if (S.idx_count < MAX_INDICES) S.idx[S.idx_count++] = param;
+            return;
+        }
+        if (method == M_SET_BEGIN_END) { gl_begin_end(param); return; }
+    }
+    gl_method_body(method, param);
+}
+
+static __attribute__((noinline)) void gl_method_body(uint32_t method, uint32_t param)
+{
     if (g_rep_on) {
         if (g_rep_on < 0) g_rep_on = getenv("RECOMP_GL_REPEATS") ? 1 : 0;
         if (g_rep_on) rep_method(method, param);
@@ -12658,25 +12730,7 @@ void nv2a_gl_method(uint32_t method, uint32_t param)
         S.const_load = param; S.const_sub = 0; break;
 
     case M_SET_BEGIN_END:
-        if (param) {
-            S.prim = param;
-            S.idx_count = 0;
-            S.inline_count = 0;
-            S.draw_count = 0;
-            S.consts_since_geom = 0;
-            S.arrays_since_geom = 0;
-            g_imm_n = 0;
-            g_imm_dropped = 0;
-        } else {
-            ensure_ready();
-            /* No array or inline vertices, but some sent one at a time. */
-            if (g_imm_n && !S.idx_count && !S.inline_count) imm_draw();
-            else do_draw();
-            S.prim = 0;
-            S.idx_count = 0;
-            S.inline_count = 0;
-            g_imm_n = 0;
-        }
+        gl_begin_end(param);
         break;
     case M_ARRAY_ELEMENT16:
         split_batch_if_state_moved();

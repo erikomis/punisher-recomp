@@ -1,5 +1,6 @@
 # Build output and generated code (regenerate with the pipeline)
 game/build/
+game/build-android/
 game/src/recomp/gen/
 .venv/
 # Game files: never commit anything from the disc
@@ -11,3 +12,4 @@ third_party/
 # Run logs and OS clutter
 *.log
 .DS_Store
+out/

@@ -512,6 +512,13 @@ int main(int argc, char **argv)
     (void)argv;
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+#if defined(__ANDROID__)
+    /* The data folder, the log and the paths, before anything reads them. */
+    {
+        extern void punisher_android_paths(void);
+        punisher_android_paths();
+    }
+#endif
     printf("=== The Punisher (Xbox) - static recompilation ===\n");
 
     /* The SDL presenter must not fall back to OpenGL. */
@@ -576,8 +583,9 @@ int main(int argc, char **argv)
         printf("[VIDEO] internal resolution %ldx%ld (PUNISHER_RES=%s)\n",
                640 * scale, 480 * scale, r);
     }
-#if defined(__APPLE__)
-    /* The GPU front-end (src/nv2a_gl) draws with Metal into our window.
+#if defined(__APPLE__) || defined(__ANDROID__)
+    /* The GPU front-end (src/nv2a_gl) draws with Metal (Mac) or Vulkan
+     * (Android) into our window.
      * RECOMP_GL=0 falls back to the toolkit's CPU rasteriser + SDL window. */
     {
         const char *gl = getenv("RECOMP_GL");

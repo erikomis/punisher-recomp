@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Punisher (static recompilation) on Android: SDL2's activity hosting
+     libmain.so. The game data is not in the APK: put your own disc image in
+     the app's files folder (see game/src/host_android.c and the README).
+     Vulkan 1.3 is what the renderer needs; it is declared, not required, so
+     the install is not refused on a device whose driver says otherwise. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.erikomis.punisher"
+    android:installLocation="auto">
+
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+
+    <!-- Rumble. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- extractNativeLibs: libmain.so is large and is opened from a plain
+         file. allowBackup off: the data is the user's own disc. -->
+    <application android:label="The Punisher"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:isGame="true"
+        android:appCategory="game"
+        android:hardwareAccelerated="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+        <!-- adb's simpleperf may sample a release build. -->
+        <profileable android:shell="true" />
+
+        <activity android:name="io.github.erikomis.punisher.PunisherActivity"
+            android:label="The Punisher"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:launchMode="singleInstance"
+            android:preferMinimalPostProcessing="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.GAME" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -1,0 +1,195 @@
+# The Punisher — static recompilation for macOS (Android next)
+
+🌐 **English** · [Português (BR)](README.pt-BR.md)
+
+A native port of **The Punisher** (original Xbox, 2005, THQ/Volition, USA,
+Title ID `54510018`, XDK 5849) to **macOS/arm64**. It is built by static
+recompilation: the game's x86 code is translated to C and compiled into a
+native executable, and its graphics run on Metal. It is not an emulator.
+Android/arm64 with Vulkan is the next target and will share the same core.
+
+**The first mission is playable.** The game:
+
+- boots and plays the intro movies;
+- shows the menus and lets you create a profile;
+- plays the in-engine interrogation cutscene;
+- drops you into the first level (the New York crack-house alley) with the
+  third-person player, enemies, the HUD, audio and input working.
+
+It runs at a steady 60 fps at 1080p on an M4 Pro.
+
+> **No game data is included.** You need your own copy of the game, as an
+> XISO image of the original disc. The build extracts the executable from
+> that image, and at run time the game reads its data straight from it.
+
+## Status
+
+| Area | State |
+|---|---|
+| Boot, intro movies, menus, profiles | ✅ |
+| In-engine cutscenes | ✅ characters render (fixed-function skinning) |
+| First level: movement, camera, shooting, HUD | ✅ |
+| Audio (music, effects, voices) | ✅ clean in menus and gameplay. Some loud moments of the intro movie clip briefly |
+| Keyboard | ✅ works as the pad by default |
+| Controllers (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ supported through SDL2, but not yet tested on real hardware |
+| Stability | ⚠️ an intermittent freeze a few seconds into the first level was seen once in three runs at 1080p; being fixed |
+| Later levels | ❓ not played yet |
+| Android (Vulkan) | 🚧 next. Research notes are in [docs/ANDROID_NOTES.md](docs/ANDROID_NOTES.md) |
+
+Graphics options:
+
+- internal resolution from 480p up to 4K;
+- MSAA (4x by default);
+- optional SMAA;
+- 16x anisotropic filtering.
+
+## Requirements
+
+- A Mac with Apple silicon.
+- Xcode Command Line Tools.
+- CMake 3.20 or newer.
+- Homebrew `sdl2` and `openssl@3`.
+- Python 3.12. `scripts/rebuild.sh` creates `.venv` and installs `capstone`
+  into it.
+- About 3 GB of free disk space for the generated C and the build.
+
+## Building
+
+```sh
+ISO="/path/to/Punisher, The (USA).iso" scripts/rebuild.sh
+```
+
+`scripts/rebuild.sh` runs the steps below in order. You can run any of them
+on its own by name, for example `scripts/rebuild.sh lift build`.
+
+| Step | What it does |
+|---|---|
+| `toolkit` | [`scripts/setup_toolkit.sh`](scripts/setup_toolkit.sh) clones [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) v0.19.0 into `third_party/xboxrecomp` and applies [`patches/xboxrecomp-v0.19.0-punisher.patch`](patches/). With `TOOLKIT_FORK=1` it clones the [erikomis/xboxrecomp](https://github.com/erikomis/xboxrecomp) fork instead (branch `punisher`), which holds the same changes as commits. |
+| `venv` | Creates the Python 3.12 virtualenv with capstone. |
+| `extract` | [`scripts/extract_xbe.py`](scripts/extract_xbe.py) copies `default.xbe` and the disc's file list out of the ISO into `game_files/`. |
+| `analyse` | Runs the toolkit's analysis passes: XBE parser, disassembly, function identification and ABI analysis. |
+| `lift` | Translates the game's x86 code to C in `game/src/recomp/gen/`: about 11,000 functions, 250 per file. |
+| `build` | Runs CMake and produces `game/build/punisher_recomp`. |
+
+## Playing
+
+```sh
+PUNISHER_ISO="/path/to/Punisher, The (USA).iso" scripts/run_mac.sh
+```
+
+**Keyboard.** Plug in a controller and it takes over. The keyboard keeps
+working alongside it.
+
+| Action | Key |
+|---|---|
+| Move (left stick) | W A S D |
+| Look / aim (right stick) | I J K L |
+| A / B / X / Y | Z / X / C / V |
+| Left / right trigger (right trigger fires) | 1 / 3 |
+| Black / White | E / Q |
+| Start / Back | Enter / Backspace |
+| D-pad | arrow keys |
+
+On a controller, buttons map by position, so a PlayStation Cross is A.
+Black and White are LB and RB. On DualShock 4 and DualSense pads the light
+bar turns red.
+
+**Settings** (environment variables):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PUNISHER_RES` | `1080p` | Internal resolution: `480p`, `720p`, `1080p`, `1440p`, `4k`, or a multiplier such as `x3`. The game draws 640×480 and the GPU renders it at a whole multiple of that. |
+| `PUNISHER_MSAA` | `4` | MSAA sample count: 1, 2, 4 or 8. |
+| `PUNISHER_SMAA` | `0` | `1` turns SMAA on. |
+| `RECOMP_GL_ANISO` | `16` | Anisotropic filtering level. |
+| `PUNISHER_WINDOW_SCALE` | | Window size as a multiple of 640×480. |
+| `PUNISHER_CONTROLLER_DB` | | Extra SDL controller mappings (gamecontrollerdb.txt format). |
+| `PUNISHER_ISO` | | The disc image. Its files are served without being extracted. |
+| `PUNISHER_GAME_DIR` | `game_files` | Folder with `default.xbe`. Files placed here override files on the disc. |
+| `PUNISHER_HDD_DIR` | the toolkit's | Where saves go. |
+
+## How it works
+
+The game links Direct3D 8 statically (D3D8LTCG), so it never calls a D3D
+API that could be replaced. Instead it writes NV2A GPU command buffers
+(pushbuffers) itself. The toolkit runs the lifted code against an emulated
+Xbox kernel. Its pushbuffer executor walks those command buffers and hands
+every graphics method to the renderer.
+
+The renderer has two halves:
+
+- the NV2A front-end from [Jet Set Radio Future Unleashed](https://github.com/JuMatt/JetSetRadioFuture-Unleashed)
+  (`game/src/nv2a_gl`), which translates vertex programs, register combiners,
+  textures and surfaces into shaders and state;
+- a Metal back end (`game/src/nv2a_metal`).
+
+Audio is the toolkit's emulated MCPX APU, played through SDL2.
+
+### What it took to make it playable
+
+Each item is a real difference between this game and the toolkit's
+assumptions. The details are in comments at the code.
+
+- **Contiguous memory reuse** (`RECOMP_HEAP_RECLAIM=1`, `game/src/main.c`).
+  The toolkit kept every freed contiguous block forever. The 64 MB window ran
+  out while a mission loaded, the level's 2.4 MB frame buffers were refused,
+  and D3D drew the level at physical address 0, so the screen stayed black.
+- **Fixed-function vertex blending**
+  (`game/src/nv2a_gl/nv2a_vsh.c`, `nv2a_gl.c`). Every character in this game
+  is drawn with D3D's hardware skinning: up to four model-view matrices mixed
+  by per-vertex weights. The front-end kept only matrix 0, so characters
+  landed at the camera. The player vanished, and close-ups smeared into
+  full-width bands.
+- **Recorded pushbuffers** (`nv2a_pb_software_method` in `main.c`). D3D
+  replays pre-recorded command buffers and patches their closing JUMP through
+  its GPU interrupt handler (software methods 12, 13 and 14). Without that
+  patch the walk replayed stale commands, and the level's frame never reached
+  the screen.
+- **Fences without a kick** (the kick watchdog in `main.c`). D3D inserts some
+  fences without kicking the GPU. On the console something else kicks soon
+  after; here the game waited forever starting a mission.
+- **D3D's busy event** (software method 5, plus `xbox_KeSetGuestEvent` in the
+  toolkit). This wakes D3D when it sleeps waiting for the GPU.
+- **DMA walk by default** (`RECOMP_PB_WALK=dma`). The segment scan stopped at
+  the first jump out of the ring and dropped the fences after it.
+- **Fence latch under the segment scan, and the semaphore found through the
+  D3D device** (toolkit patch, `nv2a_pb_exec.c`).
+- **Contiguous memory kept off the image's physical pages**
+  (`RECOMP_CONTIG_AVOID_IMAGE=1`). DirectSound points voices into the 14 MB
+  image's `.data`. A frame buffer at the same physical address made the APU
+  play the frame buffer: full-scale noise over every movie.
+- **Disc files from the ISO** (toolkit `xiso_vfs.c`). No extraction is
+  needed.
+- **Renderer fixes for this game.** Hooks into the executor's fast paths,
+  palettized 8-bit textures, the composite matrix mirrored into constants 0–3,
+  the clip rectangle used as the scissor, and choosing which surface to
+  present.
+
+### Debug switches
+
+These are useful when something looks wrong:
+
+| Variable | What it does |
+|---|---|
+| `RECOMP_GL_DUMP_FB=<prefix>` | Writes frame dumps as BMP files. Combine with `RECOMP_GL_DUMP_SECS`, `_EVERY` and `_MAX`. |
+| `RECOMP_GL_DRAW_LOG=<n>` | Logs one line per draw for a frame that has at least n draws. Combine with `RECOMP_GL_DRAW_LOG_SEC`. |
+| `RECOMP_GL_FF_NOSKIN=1` | Disables fixed-function skinning, for A/B comparison. |
+| `RECOMP_GL_PRESENT_LOG=1` | Reports which surface is presented. |
+| `RECOMP_PAD_LIVE=<file>` | Drives the pad from a file: append button names such as `a`, `start` or `lup:1000` while the game runs. |
+| `RECOMP_AUDIO_WAV=<file>` | Records the audio output. |
+| `RECOMP_MUTE=1` | Silences the output device. |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [`game/`](game/) | The port: `main.c` (boot, environment, D3D hooks), the renderer (`src/nv2a_gl`, `src/nv2a_metal`), the Mac window and controllers, and `CMakeLists.txt` |
+| [`patches/`](patches/) | The toolkit patch over xboxrecomp v0.19.0 |
+| [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh` |
+| [`docs/`](docs/) | Notes, including the Android research |
+
+## Credits and licence
+
+See [CREDITS.md](CREDITS.md). The project is MIT-licensed; see
+[LICENSE](LICENSE). *The Punisher* is a trademark of Marvel; the game belongs
+to its publishers. This project contains none of their code or assets.

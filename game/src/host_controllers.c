@@ -13,6 +13,14 @@
  *   punisher_controllers_hints()  before SDL_Init
  *   punisher_controllers_init()   after it
  *   punisher_controllers_event()  for each event, after the input layer's
+ *   punisher_quit_held()          each turn of the event loop: 1 = quit now
+ *
+ * Quitting. The game has no "exit" of its own (an Xbox title never ends), and
+ * a full-screen window has no close button, so every host takes one gesture:
+ * Start and Back held together for two seconds -- on any controller, on the
+ * keyboard (Enter + Backspace, the keys that are Start and Back) or on the
+ * Android touch overlay. The system's own ways still work too: closing the
+ * window, Alt+F4 on Windows, Cmd+Q on the Mac.
  *
  * Mapping of the Xbox pad onto a modern one (positional, so a PlayStation
  * Cross is Xbox A and a Nintendo B -- the bottom button -- is too):
@@ -94,6 +102,64 @@ void punisher_controllers_init(void)
     n = SDL_NumJoysticks();
     fprintf(stderr, "[PAD] %d controller(s) at start%s\n", n < 0 ? 0 : n,
             n > 0 ? "" : "; keyboard is the pad until one is connected");
+}
+
+/* ── Quitting: Start + Back held for two seconds ─────────────────────── */
+
+#define QUIT_HOLD_MS 2000
+
+#if defined(__ANDROID__)
+int punisher_touch_quit_chord(void);     /* host_touch.c: BACK and START down */
+#endif
+
+static int quit_chord_down(void)
+{
+    const Uint8 *k = SDL_GetKeyboardState(NULL);
+    int i, n = SDL_NumJoysticks();
+
+    if (k && (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER])
+          && k[SDL_SCANCODE_BACKSPACE])
+        return 1;
+    for (i = 0; i < n; i++) {
+        SDL_GameController *c;
+        if (!SDL_IsGameController(i))
+            continue;
+        c = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(i));
+        if (c && SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START)
+              && SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK))
+            return 1;
+    }
+#if defined(__ANDROID__)
+    if (punisher_touch_quit_chord())
+        return 1;
+#endif
+    return 0;
+}
+
+/* On the main thread, from the event loop, which wakes at least every
+ * 100 ms: the hold is timed to that. */
+int punisher_quit_held(void)
+{
+    static Uint32 since;
+    Uint32 now = SDL_GetTicks();
+
+    if (!quit_chord_down()) {
+        if (since)
+            fprintf(stderr, "[QUIT] Start+Back let go: playing on\n");
+        since = 0;
+        return 0;
+    }
+    if (!since) {
+        since = now ? now : 1;
+        fprintf(stderr, "[QUIT] Start+Back held: quitting in %d s\n",
+                QUIT_HOLD_MS / 1000);
+        return 0;
+    }
+    if (now - since < QUIT_HOLD_MS)
+        return 0;
+    fprintf(stderr, "[QUIT] Start+Back held for %d s: quitting\n",
+            QUIT_HOLD_MS / 1000);
+    return 1;
 }
 
 void punisher_controllers_event(const SDL_Event *ev)

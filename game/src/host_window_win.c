@@ -39,6 +39,7 @@
 void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
+int  punisher_quit_held(void);       /* Start+Back held 2 s */
 
 static SDL_Window  *s_win;
 static volatile int s_visible = 1;
@@ -153,11 +154,12 @@ static void read_env_file(const char *dir)
 void punisher_win32_paths(void);
 void punisher_win32_paths(void)
 {
-    char *pref = SDL_GetPrefPath("erikomis", "punisher-recomp");
+    char *pref = SDL_GetPrefPath(NULL, "punisher-recomp");
     char hdd[1024], shaders[1024];
     size_t n;
 
-    /* SDL returns %APPDATA%\punisher-recomp\ in UTF-8, which is what the
+    /* No organisation folder, as on the Mac (~/Library/Application Support/
+     * punisher-recomp): SDL returns %APPDATA%\punisher-recomp\ in UTF-8, which is what the
      * renderer's UTF-8 shader cache paths expect. Drop the trailing slash. */
     if (pref) {
         snprintf(s_data, sizeof s_data, "%s", pref);
@@ -271,6 +273,10 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        if (punisher_quit_held()) {
+            quit = 1;
+            break;
+        }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
         do {

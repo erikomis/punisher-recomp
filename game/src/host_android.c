@@ -36,6 +36,11 @@ void xbox_InputSdlEvent(const SDL_Event *ev);
 void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
+int  punisher_quit_held(void);       /* Start+Back held 2 s */
+
+/* SDL_AndroidSendMessage command (SDL's user range starts at 0x8000);
+ * PunisherActivity.COMMAND_QUIT is the same number. */
+#define PUNISHER_ANDROID_QUIT 0x8001
 
 static SDL_Window   *s_win;
 static volatile int  s_visible = 1;
@@ -273,6 +278,10 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        if (punisher_quit_held()) {
+            quit = 1;
+            break;
+        }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
         do {
@@ -301,6 +310,12 @@ int punisher_host_window_main(int (*guest_main)(void))
             }
         } while (SDL_PollEvent(&ev));
     }
-    /* Leaving ends the process: lifted code cannot be stopped mid-flight. */
+    /* Leaving ends the process: lifted code cannot be stopped mid-flight.
+     * Close the activity first (PunisherActivity.onUnhandledMessage), so the
+     * game leaves the screen and the recents list instead of the system
+     * finding a dead process behind a live task; give the UI thread a
+     * moment to do it. */
+    if (quit && SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0) == 0)
+        SDL_Delay(300);
     exit(done ? s_guest_rc : 0);
 }

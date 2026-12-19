@@ -163,6 +163,12 @@ On a controller, buttons map by position, so a PlayStation Cross is A.
 Black and White are LB and RB. On DualShock 4 and DualSense pads the light
 bar turns red.
 
+**Quitting.** Hold **Start + Back** for two seconds: on a controller, on the
+keyboard (Enter + Backspace) or on the Android touch buttons. It works on
+macOS, Windows and Android, in full screen too. The system's own ways still
+work: closing the window, Cmd+Q on the Mac, Alt+F4 on Windows. On Android the
+game also leaves the recents list.
+
 **Settings** (environment variables):
 
 | Variable | Default | Meaning |

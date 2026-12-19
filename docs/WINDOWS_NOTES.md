@@ -56,8 +56,10 @@ to it at build time. Everything else the program needs at run time lives in
 before launching. `PUNISHER_RES`,
 `PUNISHER_MSAA`, `PUNISHER_SMAA`, `PUNISHER_WIDESCREEN`,
 `PUNISHER_WINDOW_SCALE`, `RECOMP_FULLSCREEN` and `RECOMP_MUTE` behave as on
-the other hosts. Alt+Enter toggles fullscreen; closing the window ends the
-process (lifted code cannot be stopped mid-flight).
+the other hosts. Alt+Enter toggles fullscreen. To quit, hold Start + Back
+(Enter + Backspace on the keyboard) for two seconds, press Alt+F4 or close
+the window; any of them ends the process (lifted code cannot be stopped
+mid-flight).
 
 ## What changed from Android
 

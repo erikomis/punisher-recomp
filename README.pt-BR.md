@@ -163,6 +163,12 @@ No controle, os botões seguem a posição: o X do PlayStation é o A. Black e
 White ficam em LB e RB. No DualShock 4 e no DualSense, a barra de luz fica
 vermelha.
 
+**Sair do jogo.** Segure **Start + Back** por dois segundos: no controle, no
+teclado (Enter + Backspace) ou nos botões de toque do Android. Funciona no
+macOS, no Windows e no Android, inclusive em tela cheia. Os jeitos do próprio
+sistema continuam valendo: fechar a janela, Cmd+Q no Mac, Alt+F4 no Windows.
+No Android o jogo também sai da lista de apps recentes.
+
 **Configurações** (variáveis de ambiente):
 
 | Variável | Padrão | Significado |

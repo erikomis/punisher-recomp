@@ -33,6 +33,7 @@ void xbox_InputSdlEvent(const SDL_Event *ev);
 void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
+int  punisher_quit_held(void);       /* Start+Back held 2 s */
 
 static SDL_Window   *s_win;
 static CAMetalLayer *s_layer;
@@ -196,6 +197,10 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        if (punisher_quit_held()) {
+            quit = 1;
+            break;
+        }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
         do {

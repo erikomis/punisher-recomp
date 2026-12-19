@@ -16,8 +16,8 @@
  * VkPipelineCache kept on disk per driver.
  *
  * Descriptors. Set 0 is the draw's buffers, all of them in the frame's arena:
- * binding 0 the vertices (a whole arena chunk; the table says where vertex 0
- * is), bindings 1-4 c[], Nv2aVU, the attribute table and Nv2aFU as dynamic
+ * binding 0 the vertices (a whole arena chunk; where vertex 0 is in it
+ * goes with the draw, as its first instance), bindings 1-4 c[], Nv2aVU, the attribute table and Nv2aFU as dynamic
  * uniform buffers -- so a draw binds one long-lived set with four offsets
  * and updates no descriptor. Set 1 is the four textures as combined image
  * samplers, from a pool of the frame's own, one set per distinct four.
@@ -101,6 +101,10 @@ float nv2a_wide_aspect(void);
 #define NVK_FRAMES        3
 #define NVK_ARENA_CHUNK   (8u << 20)
 #define NVK_ARENA_CHUNKS  16
+#define NVK_KEPT_BLOCK    (16u << 20)
+#define NVK_KEPT_BLOCKS   32         /* kept geometry: 16 MB each, made as needed */
+#define NVK_VSOURCES      (NVK_ARENA_CHUNKS + NVK_KEPT_BLOCKS)
+#define NVK_MAX_VBUF      8200
 #define NVK_MAX_TEX       8192
 #define NVK_MAX_RT        64
 #define NVK_MAX_PROG      4096
@@ -140,10 +144,13 @@ static VkPipelineCache  g_pcache;
 static VkDescriptorSetLayout g_dsl_buf, g_dsl_tex;
 static VkPipelineLayout g_pl, g_pl_blit;
 static VkDescriptorPool g_buf_pool;          /* the set-0 sets: they live for ever */
-/* GPU time: a timestamp as a frame's first command buffer starts and one as
- * its last ends, read when the frame's slot comes round again. */
+/* GPU time: a timestamp as each of a frame's command buffers starts and one
+ * as it ends (a frame submitted in parts is idle in between), read when the
+ * frame's slot comes round again. */
+#define NVK_TS_PAIRS 32
 static VkQueryPool      g_qpool;
 static double           g_ts_period_ms, g_ms_gpu_busy;
+static int              g_ts_reset;
 
 
 /* Vulkan 1.3's commands, fetched from the device (see the head of the file). */
@@ -394,11 +401,27 @@ static uint32_t g_bound[4];
 static uint8_t  *g_vu, *g_fu;            /* the two uniform structs */
 static uint8_t  *g_vu_sent, *g_fu_sent;  /* as last copied into the arena */
 static uint32_t  g_vu_size, g_fu_size;
+static uint32_t  g_uoff[NV2A_U_COUNT], g_ustride[NV2A_U_COUNT];   /* each uniform's place in them */
+static uint8_t   g_uok[NV2A_U_COUNT];
 static float     g_consts[NV2A_VSH_NUM_CONSTS][4];
 static int       g_consts_dirty = 1;
 static Nv2aMslAttrTable g_attr, g_attr_sent;
 static float     g_generic[16][4];
-static int       g_vchunk = -1;          /* the arena chunk holding the vertices */
+static int       g_vchunk = -1;          /* where the vertices are: an arena chunk of
+                                          * this frame's, or NVK_ARENA_CHUNKS + a block
+                                          * of kept geometry */
+static uint32_t  g_vbase;                /* ...and where vertex 0 is in it, in floats:
+                                          * the shader's gl_InstanceIndex */
+/* The bytes of each uniform struct written since it was last compared with
+ * the copy in the arena: [lo, hi). Only those are compared -- the structs are
+ * kilobytes, and most draws write a few values that have not changed. */
+static uint64_t  g_n_u_same, g_n_u_conly, g_n_u_vonly;
+static uint32_t  g_vu_lo = 0xFFFFFFFFu, g_vu_hi, g_fu_lo = 0xFFFFFFFFu, g_fu_hi;
+static void u_touch(int frag, uint32_t off, uint32_t n)
+{
+    if (frag) { if (off < g_fu_lo) g_fu_lo = off; if (off + n > g_fu_hi) g_fu_hi = off + n; }
+    else      { if (off < g_vu_lo) g_vu_lo = off; if (off + n > g_vu_hi) g_vu_hi = off + n; }
+}
 static int       g_uchunk = -1;          /* ...and the one holding the uniforms */
 static uint32_t  g_off_c, g_off_vu, g_off_at, g_off_fu;   /* where, in g_uchunk */
 
@@ -427,7 +450,13 @@ static uint64_t g_n_draws, g_n_passes, g_n_frames, g_n_rect_clears, g_n_load_cle
 static uint32_t g_n_progs, g_n_psos, g_n_tex, g_n_readbacks, g_n_snapshots;
 static uint64_t g_arena_peak, g_n_presented, g_n_hidden, g_n_no_image, g_n_texsets;
 static double   g_ms_compile, g_ms_pso, g_ms_pso_max, g_ms_gpu_wait;
-/* Where a frame's time goes in here, said every 600 frames. */
+/* What a frame is made of, said every 600 frames -- and with
+ * RECOMP_VK_TIMING=1 where its time goes in here: two clock readings a call,
+ * which at several thousand draws a frame is itself a tenth of the frame, so
+ * not unless asked. */
+static int      g_timing;
+#define T0()    double t0_ = g_timing ? now_ms() : 0.0
+#define TADD(v) do { if (g_timing) (v) += now_ms() - t0_; } while (0)
 static double   g_t_verts, g_t_draw, g_t_submit, g_t_acquire;
 static uint64_t g_t_draws0, g_t_passes0, g_t_arena, g_t_rect0, g_t_sub0;
 static uint32_t g_t_rb0, g_t_snap0;
@@ -436,7 +465,10 @@ static double   g_t_busy0, g_t_wait0, g_t_last;
 
 /* ---- frames --------------------------------------------------------------------- */
 
-typedef struct { VkImage img; VkImageView view; MemRef mem; VkBuffer buf; VkDeviceMemory bmem; } Garbage;
+typedef struct { VkImage img; VkImageView view; MemRef mem; VkBuffer buf; VkDeviceMemory bmem;
+                 uint32_t kblock1, koff, ksize;      /* a range of kept geometry (block + 1) */
+} Garbage;
+static void kept_free(uint32_t block, uint32_t off, uint32_t size);
 
 typedef struct {
     VkCommandPool   pool;
@@ -444,13 +476,14 @@ typedef struct {
     uint32_t        ncb, cb_used;
     VkFence         fence;
     int             pending;             /* the fence was submitted */
-    int             ts_begun, ts_written;/* its timestamps (g_qpool) */
+    uint32_t        ts_n;                /* timestamp pairs written (g_qpool) */
+    int             ts_open;             /* the current buffer has its first */
     VkSemaphore     sem_acq, sem_done;   /* the swapchain image's, for a flip */
     /* the arena */
     struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; uint32_t size; } chunk[NVK_ARENA_CHUNKS];
     uint32_t        nchunk, cur, pos;
     uint64_t        used;
-    VkDescriptorSet set0[NVK_ARENA_CHUNKS][NVK_ARENA_CHUNKS];   /* [vertices][uniforms] */
+    VkDescriptorSet set0[NVK_VSOURCES][NVK_ARENA_CHUNKS];       /* [vertices][uniforms] */
     /* the texture sets */
     VkDescriptorPool tpool[8];
     uint32_t        ntpool, tpool_cur;
@@ -460,6 +493,7 @@ typedef struct {
 } NvkFrame;
 static NvkFrame g_frame[NVK_FRAMES];
 static uint32_t g_slot;
+static uint32_t g_frame_serial;          /* one more for each frame begun */
 static int      g_frame_open;
 static VkCommandBuffer g_cb, g_up;       /* main and upload, while recording */
 static int      g_in_pass;
@@ -490,6 +524,7 @@ static void junk_collect(NvkFrame *f)
         mem_free(&g->mem);
         if (g->buf)  vkDestroyBuffer(g_dev, g->buf, NULL);
         if (g->bmem) vkFreeMemory(g_dev, g->bmem, NULL);
+        if (g->kblock1) kept_free(g->kblock1 - 1, g->koff, g->ksize);
     }
     f->njunk = 0;
 }
@@ -585,13 +620,17 @@ static void frame_begin(void)
             g_ms_gpu_wait += now_ms() - t0;
             f->pending = 0;
         }
-        if (f->ts_written && g_qpool) {
-            uint64_t ts[2];
-            if (vkGetQueryPoolResults(g_dev, g_qpool, g_slot * 2, 2, sizeof ts, ts, 8,
-                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0])
-                g_ms_gpu_busy += (double)(ts[1] - ts[0]) * g_ts_period_ms;
+        if (f->ts_n && g_qpool) {
+            uint64_t ts[NVK_TS_PAIRS * 2];
+            uint32_t k;
+            if (vkGetQueryPoolResults(g_dev, g_qpool, g_slot * NVK_TS_PAIRS * 2, f->ts_n * 2, sizeof ts, ts, 8,
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                for (k = 0; k < f->ts_n; k++)
+                    if (ts[k * 2 + 1] > ts[k * 2])
+                        g_ms_gpu_busy += (double)(ts[k * 2 + 1] - ts[k * 2]) * g_ts_period_ms;
         }
-        f->ts_written = f->ts_begun = 0;
+        f->ts_n = 0; f->ts_open = 0;
+        g_ts_reset = 1;
         vkResetFences(g_dev, 1, &f->fence);
         vkResetCommandPool(g_dev, f->pool, 0);
         f->cb_used = 0;
@@ -601,16 +640,24 @@ static void frame_begin(void)
         junk_collect(f);
         f->cur = 0; f->pos = 0; f->used = 0;
         g_frame_open = 1;
+        g_frame_serial++;
         g_consts_dirty = 1;          /* last frame's copies are in another slot */
         g_vchunk = -1;
         g_uchunk = -1;
     }
     if (g_up && g_frame[g_slot].cb_used == sizeof g_frame[0].cb / sizeof g_frame[0].cb[0]) return;
     g_cb = cb_new();
-    if (g_cb && g_qpool && !g_frame[g_slot].ts_begun) {
-        vkCmdResetQueryPool(g_cb, g_qpool, g_slot * 2, 2);
-        vkCmdWriteTimestamp(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qpool, g_slot * 2);
-        g_frame[g_slot].ts_begun = 1;
+    if (g_cb && g_qpool) {
+        NvkFrame *f = &g_frame[g_slot];
+        if (g_ts_reset) {
+            vkCmdResetQueryPool(g_cb, g_qpool, g_slot * NVK_TS_PAIRS * 2, NVK_TS_PAIRS * 2);
+            g_ts_reset = 0;
+        }
+        if (f->ts_n < NVK_TS_PAIRS) {
+            vkCmdWriteTimestamp(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qpool,
+                                g_slot * NVK_TS_PAIRS * 2 + f->ts_n * 2);
+            f->ts_open = 1;
+        }
     }
 }
 
@@ -710,9 +757,11 @@ static void submit(int end_of_frame, int wait)
         if (end_of_frame) g_frame_open = 0;
         return;
     }
-    if (end_of_frame && g_cb && f->ts_begun) {
-        vkCmdWriteTimestamp(g_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qpool, g_slot * 2 + 1);
-        f->ts_written = 1;
+    if (g_cb && f->ts_open) {
+        vkCmdWriteTimestamp(g_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qpool,
+                            g_slot * NVK_TS_PAIRS * 2 + f->ts_n * 2 + 1);
+        f->ts_n++;
+        f->ts_open = 0;
     }
     if (g_up) { vkEndCommandBuffer(g_up); cbs[n++] = g_up; }
     if (g_cb) { vkEndCommandBuffer(g_cb); cbs[n++] = g_cb; }
@@ -1622,8 +1671,11 @@ static void vk_uniform_f(int id, const float *v, int n)
         g_consts_dirty = 1;
         return;
     }
-    if (!nv2a_uniform_msl_offset(id, &off, &stride)) return;
+    if (!g_uok[id]) return;
+    off = g_uoff[id]; stride = g_ustride[id];
     base = d->frag ? g_fu : g_vu;
+    u_touch(d->frag, off, d->type == NV2A_UT_VEC3 ? (uint32_t)n * stride
+                        : (uint32_t)n * (d->type == NV2A_UT_FLOAT ? 4u : d->type == NV2A_UT_VEC2 ? 8u : 16u));
     switch (d->type) {
     case NV2A_UT_VEC3:     /* packed threes in, sixteen-byte slots out */
         for (k = 0; k < n; k++) memcpy(base + off + (uint32_t)k * stride, v + 3 * k, 12);
@@ -1636,6 +1688,20 @@ static void vk_uniform_f(int id, const float *v, int n)
     }
 }
 
+/* Part of the vertex program's constants. There is one table of them here for
+ * every program, where OpenGL has one a program: a run the front half sends
+ * for the program in use is a run that changed since some program was last
+ * told, so writing each into the one table keeps it whole. */
+static int vk_uniform_f_part(int id, int first, const float *v, int n)
+{
+    if (id != NV2A_U_C || !v || first < 0 || n <= 0) return 0;
+    if (first >= NV2A_VSH_NUM_CONSTS) return 1;
+    if (first + n > NV2A_VSH_NUM_CONSTS) n = NV2A_VSH_NUM_CONSTS - first;
+    memcpy((uint8_t *)g_consts + (size_t)first * 16, v, (size_t)n * 16);
+    g_consts_dirty = 1;
+    return 1;
+}
+
 static void vk_uniform_i(int id, int v)
 {
     uint32_t off, stride;
@@ -1644,8 +1710,10 @@ static void vk_uniform_i(int id, int v)
     if (id < 0 || id >= NV2A_U_COUNT) return;
     d = &nv2a_uniform_desc[id];
     if (d->type != NV2A_UT_INT) return;          /* sampler units: bound by index */
-    if (!nv2a_uniform_msl_offset(id, &off, &stride)) return;
+    if (!g_uok[id]) return;
+    off = g_uoff[id]; stride = g_ustride[id]; (void)stride;
     memcpy((d->frag ? g_fu : g_vu) + off, &i32, 4);
+    u_touch(d->frag, off, 4);
 }
 
 static void vk_texture(int unit, uint32_t tex)
@@ -1998,30 +2066,199 @@ static VkPipeline pso_for(uint32_t prog, uint32_t cls)
     return pso;
 }
 
-/* ---- vertices and draws ----------------------------------------------------------------- */
 
-static void vk_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
-                        const int attr_at[16], uint32_t const_mask,
-                        const float const_attr[16][4])
+/* ---- geometry kept between draws (vbuf_*) ------------------------------------------
+ *
+ * The front half's vertex cache (nv2a_gl.c, "geometry kept between frames")
+ * converts a draw's vertices once and keeps them; here is where they are
+ * kept. Without it every draw's vertices are converted and copied again every
+ * frame -- a quarter of the render thread in this title's levels.
+ *
+ * Kept buffers are ranges of a few large buffers (a buffer and an allocation
+ * each would be thousands of both), which the shaders read exactly as they
+ * read the arena: the block is the set's vertex buffer and the range's start
+ * the draw's first instance. A fill never writes over what it replaces: a
+ * frame still on its way through the GPU may be reading that. It takes a new
+ * range and the old one is let go when no frame can name it. The shared
+ * buffer the front half refills for every one-off draw lives in the frame's
+ * arena instead, a new piece for each fill.
+ */
+typedef struct {
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    uint8_t       *map;
+    uint32_t       size;
+    MemRange       fr[1024];
+    int            nfr;
+} KeptBlock;
+static KeptBlock g_kept[NVK_KEPT_BLOCKS];
+static uint64_t  g_kept_total, g_kept_used;
+
+typedef struct {
+    int      used, stream;
+    int      vsrc;                 /* as g_vchunk; -1: nothing in it */
+    uint32_t voff, vsize;          /* its vertices: where, and the range taken */
+    int      isrc;                 /* likewise its indices; -1: none */
+    uint32_t ioff, isize;
+    uint32_t serial;               /* stream: the frame its pieces belong to */
+} NvkVbuf;
+static NvkVbuf  g_vbuf[NVK_MAX_VBUF];
+static uint32_t g_vbuf_hint, g_vb_bound;
+
+static int kept_alloc(uint32_t size, uint32_t *block, uint32_t *off)
 {
-    uint32_t i, bytes = nverts * stride_floats * (uint32_t)sizeof(float);
-    uint32_t off = 0;
-    int chunk = 0;
-    void *dst;
+    int i, k, pass;
+    size = (size + 63u) & ~63u;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < NVK_KEPT_BLOCKS; i++) {
+            KeptBlock *b = &g_kept[i];
+            if (!b->buf) continue;
+            for (k = 0; k < b->nfr; k++) {
+                if (b->fr[k].size < size) continue;
+                *block = (uint32_t)i; *off = (uint32_t)b->fr[k].off;
+                b->fr[k].off += size; b->fr[k].size -= size;
+                if (!b->fr[k].size) {
+                    memmove(&b->fr[k], &b->fr[k + 1], (size_t)(b->nfr - k - 1) * sizeof b->fr[0]);
+                    b->nfr--;
+                }
+                g_kept_used += size;
+                return 1;
+            }
+        }
+        for (i = 0; i < NVK_KEPT_BLOCKS; i++) if (!g_kept[i].buf) break;
+        if (i == NVK_KEPT_BLOCKS) return 0;
+        {
+            KeptBlock *b = &g_kept[i];
+            uint32_t sz = size > NVK_KEPT_BLOCK ? size : NVK_KEPT_BLOCK;
+            void *map = NULL;
+            if (!buffer_new(sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                            &b->buf, &b->mem, &map)) { b->buf = VK_NULL_HANDLE; return 0; }
+            b->map = (uint8_t *)map; b->size = sz;
+            b->nfr = 1; b->fr[0].off = 0; b->fr[0].size = sz;
+            g_kept_total += sz;
+        }
+    }
+    return 0;
+}
 
-    double t0 = now_ms();
+static void kept_free(uint32_t block, uint32_t off, uint32_t size)
+{
+    KeptBlock *b = &g_kept[block];
+    int k;
+    size = (size + 63u) & ~63u;
+    g_kept_used -= size;
+    for (k = 0; k < b->nfr; k++) if (b->fr[k].off > off) break;
+    if (k > 0 && b->fr[k - 1].off + b->fr[k - 1].size == off) {
+        b->fr[k - 1].size += size;
+        if (k < b->nfr && b->fr[k - 1].off + b->fr[k - 1].size == b->fr[k].off) {
+            b->fr[k - 1].size += b->fr[k].size;
+            memmove(&b->fr[k], &b->fr[k + 1], (size_t)(b->nfr - k - 1) * sizeof b->fr[0]);
+            b->nfr--;
+        }
+    } else if (k < b->nfr && off + size == b->fr[k].off) {
+        b->fr[k].off = off; b->fr[k].size += size;
+    } else if (b->nfr < (int)(sizeof b->fr / sizeof b->fr[0])) {
+        memmove(&b->fr[k + 1], &b->fr[k], (size_t)(b->nfr - k) * sizeof b->fr[0]);
+        b->fr[k].off = off; b->fr[k].size = size;
+        b->nfr++;
+    }   /* else: the list is full, and the range is lost to the block */
+}
+
+/* Let a range go once no frame in flight can name it. */
+static void kept_release(int src, uint32_t off, uint32_t size)
+{
+    Garbage g;
+    if (src < NVK_ARENA_CHUNKS || !size) return;        /* the arena's: nothing to do */
+    memset(&g, 0, sizeof g);
+    g.mem.block = -1;
+    g.kblock1 = (uint32_t)(src - NVK_ARENA_CHUNKS) + 1; g.koff = off; g.ksize = size;
+    junk_add(&g);
+}
+
+static int vbuf_ok(uint32_t h) { return h && h <= NVK_MAX_VBUF && g_vbuf[h - 1].used; }
+
+static uint32_t vk_vbuf_new(int stream)
+{
+    uint32_t i;
+    for (i = 0; i < NVK_MAX_VBUF; i++) {
+        uint32_t k = (g_vbuf_hint + i) % NVK_MAX_VBUF;
+        if (!g_vbuf[k].used) {
+            memset(&g_vbuf[k], 0, sizeof g_vbuf[k]);
+            g_vbuf[k].used = 1; g_vbuf[k].stream = stream;
+            g_vbuf[k].vsrc = g_vbuf[k].isrc = -1;
+            g_vbuf_hint = k + 1;
+            return k + 1;
+        }
+    }
+    return 0;
+}
+
+static void vk_vbuf_free(uint32_t h)
+{
+    NvkVbuf *b;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbuf[h - 1];
+    kept_release(b->vsrc, b->voff, b->vsize);
+    kept_release(b->isrc, b->ioff, b->isize);
+    b->used = 0;
+    if (g_vb_bound == h) g_vb_bound = 0;
+}
+
+/* `n` bytes somewhere a draw can read them: the frame's arena for the shared
+ * buffer, a range of kept geometry otherwise. */
+static uint8_t *vbuf_place(NvkVbuf *b, uint32_t n, int *src, uint32_t *off)
+{
+    if (b->stream) {
+        int chunk = 0;
+        uint8_t *p = (uint8_t *)arena_alloc(n, &chunk, off);
+        *src = p ? chunk : -1;
+        return p;
+    } else {
+        uint32_t blk = 0;
+        if (!kept_alloc(n, &blk, off)) {
+            static int said;
+            if (!said++) LOG("out of room for kept geometry (%.0f MB held)\n", (double)g_kept_total / 1048576.0);
+            *src = -1;
+            return NULL;
+        }
+        *src = NVK_ARENA_CHUNKS + (int)blk;
+        return g_kept[blk].map + *off;
+    }
+}
+
+static void vk_vbuf_fill(uint32_t h, const float *v, uint32_t vbytes, const void *idx, uint32_t ibytes)
+{
+    NvkVbuf *b;
+    uint8_t *dst;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbuf[h - 1];
     frame_begin();
-    /* Sixteen bytes past the end: an attribute of fewer than four floats at
-     * the end of the last vertex is still read as four. */
-    dst = arena_alloc(bytes + 16, &chunk, &off);
-    if (!dst) { g_vchunk = -1; return; }
-    if (bytes) memcpy(dst, v, bytes);
-    g_vchunk = chunk;
+    if (b->stream && b->serial != g_frame_serial) {
+        b->vsrc = b->isrc = -1;          /* last frame's pieces went with its arena */
+        b->serial = g_frame_serial;
+    }
+    if (v) {
+        kept_release(b->vsrc, b->voff, b->vsize);
+        /* Sixteen bytes past the end, as vertices(). */
+        b->vsize = vbytes + 16;
+        dst = vbuf_place(b, b->vsize, &b->vsrc, &b->voff);
+        if (dst) memcpy(dst, v, vbytes); else b->vsize = 0;
+    }
+    if (idx && ibytes) {
+        kept_release(b->isrc, b->ioff, b->isize);
+        b->isize = ibytes;
+        dst = vbuf_place(b, ibytes, &b->isrc, &b->ioff);
+        if (dst) memcpy(dst, idx, ibytes); else b->isize = 0;
+    }
+}
 
+static void attr_table_set(uint32_t stride_floats, const int attr_at[16], uint32_t const_mask,
+                           const float const_attr[16][4])
+{
+    uint32_t i;
     g_attr.stride = stride_floats;
     g_attr.mask = 0;
-    g_attr.pad[0] = off / 4;              /* vertex 0, in floats from the chunk's start */
-    g_attr.pad[1] = 0;
+    g_attr.pad[0] = g_attr.pad[1] = 0;
     for (i = 0; i < 16; i++) {
         if (attr_at[i] >= 0) {
             g_attr.mask |= 1u << i;
@@ -2032,7 +2269,48 @@ static void vk_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
         }
         memcpy(g_attr.value[i], g_generic[i], 16);
     }
-    g_t_verts += now_ms() - t0;
+}
+
+static void vk_vbuf_bind(uint32_t h, uint32_t stride_floats, const int attr_at[16],
+                         uint32_t const_mask, const float const_attr[16][4])
+{
+    NvkVbuf *b;
+    g_vchunk = -1;
+    g_vb_bound = 0;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbuf[h - 1];
+    frame_begin();
+    if (b->stream && b->serial != g_frame_serial) return;
+    if (b->vsrc < 0) return;
+    g_vchunk = b->vsrc;
+    g_vbase = b->voff / 4;
+    g_vb_bound = h;
+    attr_table_set(stride_floats, attr_at, const_mask, const_attr);
+}
+
+/* ---- vertices and draws ----------------------------------------------------------------- */
+
+static void vk_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
+                        const int attr_at[16], uint32_t const_mask,
+                        const float const_attr[16][4])
+{
+    uint32_t bytes = nverts * stride_floats * (uint32_t)sizeof(float);
+    uint32_t off = 0;
+    int chunk = 0;
+    void *dst;
+    T0();
+
+    frame_begin();
+    g_vb_bound = 0;
+    /* Sixteen bytes past the end: an attribute of fewer than four floats at
+     * the end of the last vertex is still read as four. */
+    dst = arena_alloc(bytes + 16, &chunk, &off);
+    if (!dst) { g_vchunk = -1; return; }
+    if (bytes) memcpy(dst, v, bytes);
+    g_vchunk = chunk;
+    g_vbase = off / 4;                    /* vertex 0, in floats from the chunk's start */
+    attr_table_set(stride_floats, attr_at, const_mask, const_attr);
+    TADD(g_t_verts);
 }
 
 static int fan_indices(uint32_t nverts)
@@ -2070,10 +2348,18 @@ static int upload_uniforms(void)
     uint8_t *dst;
 
     dc  = g_uchunk < 0 || g_consts_dirty;
-    dvu = g_uchunk < 0 || memcmp(g_vu, g_vu_sent, g_vu_size) != 0;
+    if (g_vu_hi > g_vu_size) g_vu_hi = g_vu_size;
+    if (g_fu_hi > g_fu_size) g_fu_hi = g_fu_size;
+    dvu = g_uchunk < 0 || (g_vu_lo < g_vu_hi && memcmp(g_vu + g_vu_lo, g_vu_sent + g_vu_lo, g_vu_hi - g_vu_lo) != 0);
     dat = g_uchunk < 0 || memcmp(&g_attr, &g_attr_sent, sizeof g_attr) != 0;
-    dfu = g_uchunk < 0 || memcmp(g_fu, g_fu_sent, g_fu_size) != 0;
+    dfu = g_uchunk < 0 || (g_fu_lo < g_fu_hi && memcmp(g_fu + g_fu_lo, g_fu_sent + g_fu_lo, g_fu_hi - g_fu_lo) != 0);
+    g_vu_lo = g_fu_lo = 0xFFFFFFFFu; g_vu_hi = g_fu_hi = 0;
     need = (dc ? cc : 0) + (dvu ? cvu : 0) + (dat ? cat : 0) + (dfu ? cfu : 0);
+    /* How alike consecutive draws are, for the 600-frame line: nothing new
+     * but the vertices; only the program's constants; only those and the
+     * vertex stage's uniforms. */
+    if (!need) g_n_u_same++;
+    else if (!dfu && !dat) { if (!dvu) g_n_u_conly++; else g_n_u_vonly++; }
     if (!need) return 1;
     dst = (uint8_t *)arena_alloc(need, &chunk, &off);
     if (!dst) return 0;
@@ -2109,7 +2395,8 @@ static VkDescriptorSet buffers_set(int vc, int uc)
     if (vkAllocateDescriptorSets(g_dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     memset(bi, 0, sizeof bi);
     memset(wr, 0, sizeof wr);
-    bi[0].buffer = f->chunk[vc].buf; bi[0].range = VK_WHOLE_SIZE;
+    bi[0].buffer = vc < NVK_ARENA_CHUNKS ? f->chunk[vc].buf : g_kept[vc - NVK_ARENA_CHUNKS].buf;
+    bi[0].range = VK_WHOLE_SIZE;
     bi[1].buffer = f->chunk[uc].buf; bi[1].range = sizeof g_consts;
     bi[2].buffer = f->chunk[uc].buf; bi[2].range = g_vu_size;
     bi[3].buffer = f->chunk[uc].buf; bi[3].range = sizeof g_attr;
@@ -2313,17 +2600,19 @@ static int encode_state(uint32_t cls, VkPrimitiveTopology topo)
 static void draw_do(int prim, uint32_t count);
 static void vk_draw(int prim, uint32_t count)
 {
-    double t0 = now_ms();
+    T0();
     draw_do(prim, count);
-    g_t_draw += now_ms() - t0;
+    TADD(g_t_draw);
 }
 
 static void draw_do(int prim, uint32_t count)
 {
     if (!count || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
-    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408
-        && !env_on("RECOMP_GL_NOCULL"))
-        return;                                       /* front and back culled */
+    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
+        static int nocull = -1;
+        if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
+        if (!nocull) return;                          /* front and back culled */
+    }
     if (!enc_begin()) return;
     switch (prim) {
     case NV2A_PRIM_POINTS:
@@ -2348,7 +2637,7 @@ static void draw_do(int prim, uint32_t count)
         ix[count] = 0;
         if (!encode_state(1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)) return;
         vkCmdBindIndexBuffer(g_cb, g_frame[g_slot].chunk[chunk].buf, off, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(g_cb, count + 1, 1, 0, 0, 0);
+        vkCmdDrawIndexed(g_cb, count + 1, 1, 0, 0, g_vbase);
         g_n_draws++; g_draws_since_submit++;
         return;
     }
@@ -2356,14 +2645,48 @@ static void draw_do(int prim, uint32_t count)
         if (count < 3 || !fan_indices(count)) return;
         if (!encode_state(0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) return;
         vkCmdBindIndexBuffer(g_cb, g_fan, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(g_cb, (count - 2) * 3, 1, 0, 0, 0);
+        vkCmdDrawIndexed(g_cb, (count - 2) * 3, 1, 0, 0, g_vbase);
         g_n_draws++; g_draws_since_submit++;
         return;
     default:
         if (!encode_state(0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) return;
         break;
     }
-    vkCmdDraw(g_cb, count, 1, 0, 0);
+    vkCmdDraw(g_cb, count, 1, 0, g_vbase);
+    g_n_draws++; g_draws_since_submit++;
+}
+
+/* A draw of the bound kept buffer through its index list. Fans are Vulkan's
+ * own here (the list cannot be rewritten); a loop is drawn as a strip and
+ * loses its closing segment. */
+static void vk_draw_indexed(int prim, uint32_t count, int idx32)
+{
+    NvkVbuf *b;
+    VkPrimitiveTopology topo;
+    uint32_t cls = 0;
+    if (!count || !vbuf_ok(g_vb_bound) || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
+    b = &g_vbuf[g_vb_bound - 1];
+    if (b->isrc < 0) return;
+    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
+        static int nocull = -1;
+        if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
+        if (!nocull) return;
+    }
+    switch (prim) {
+    case NV2A_PRIM_POINTS:         topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; cls = 2; break;
+    case NV2A_PRIM_LINES:          topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; cls = 1; break;
+    case NV2A_PRIM_LINE_LOOP:
+    case NV2A_PRIM_LINE_STRIP:     topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; cls = 1; break;
+    case NV2A_PRIM_TRIANGLE_STRIP: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+    case NV2A_PRIM_TRIANGLE_FAN:   topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
+    default:                       topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+    }
+    if (!enc_begin()) return;
+    if (!encode_state(cls, topo)) return;
+    vkCmdBindIndexBuffer(g_cb, b->isrc < NVK_ARENA_CHUNKS ? g_frame[g_slot].chunk[b->isrc].buf
+                                                         : g_kept[b->isrc - NVK_ARENA_CHUNKS].buf,
+                         b->ioff, idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(g_cb, count, 1, 0, 0, g_vbase);
     g_n_draws++; g_draws_since_submit++;
 }
 
@@ -2777,17 +3100,25 @@ static void vk_present(uint32_t h, uint32_t pw, uint32_t ph)
     g_n_frames++;
     if (g_n_frames % 600 == 0) {
         double now = now_ms();
+        char tm[224] = "";
+        int tn;
+        tn = snprintf(tm, sizeof tm, "; of the draws %.0f change no uniform, %.0f only constants, %.0f only "
+                      "vertex-stage ones", (double)g_n_u_same / 600.0, (double)g_n_u_conly / 600.0,
+                      (double)g_n_u_vonly / 600.0);
+        g_n_u_same = g_n_u_conly = g_n_u_vonly = 0;
+        if (g_timing && tn > 0 && tn < (int)sizeof tm)
+            snprintf(tm + tn, sizeof tm - (size_t)tn, "; in here %.2f ms vertices, %.2f ms draws",
+                     g_t_verts / 600.0, g_t_draw / 600.0);
         LOG("600 frames in %.1f s (%.1f a second): a frame is %.0f draws in %.1f passes and %.1f submits, "
             "%.2f clears inside a pass, %.2f surface copies, %.2f read-backs, %.2f MB of arena; "
-            "GPU %.2f ms busy, %.2f ms waited for; in here %.2f ms vertices, %.2f ms draws, "
-            "%.2f ms acquire, %.2f ms submit+present\n",
+            "GPU %.2f ms busy, %.2f ms waited for; %.2f ms acquire, %.2f ms submit+present%s\n",
             (now - g_t_last) / 1000.0, g_t_last > 0.0 ? 600000.0 / (now - g_t_last) : 0.0,
             (double)(g_n_draws - g_t_draws0) / 600.0, (double)(g_n_passes - g_t_passes0) / 600.0,
             (double)(g_n_submits - g_t_sub0) / 600.0, (double)(g_n_rect_clears - g_t_rect0) / 600.0,
             (double)(g_n_snapshots - g_t_snap0) / 600.0, (double)(g_n_readbacks - g_t_rb0) / 600.0,
             (double)g_t_arena / 600.0 / 1048576.0,
             (g_ms_gpu_busy - g_t_busy0) / 600.0, (g_ms_gpu_wait - g_t_wait0) / 600.0,
-            g_t_verts / 600.0, g_t_draw / 600.0, g_t_acquire / 600.0, g_t_submit / 600.0);
+            g_t_acquire / 600.0, g_t_submit / 600.0, tm);
         g_t_verts = g_t_draw = g_t_submit = g_t_acquire = 0.0;
         g_t_draws0 = g_n_draws; g_t_passes0 = g_n_passes; g_t_arena = 0;
         g_t_rect0 = g_n_rect_clears; g_t_sub0 = g_n_submits; g_t_rb0 = g_n_readbacks;
@@ -2948,7 +3279,7 @@ static int objects_init(void)
     VkPushConstantRange pcr;
     VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    uint32_t nsets = NVK_FRAMES * NVK_ARENA_CHUNKS * NVK_ARENA_CHUNKS;
+    uint32_t nsets = NVK_FRAMES * NVK_VSOURCES * NVK_ARENA_CHUNKS;
     int i;
 
     memset(b, 0, sizeof b);
@@ -2997,7 +3328,7 @@ static int objects_init(void)
     if (vkCreateFence(g_dev, &fi, NULL, &g_wait_fence) != VK_SUCCESS) return 0;
     if (g_ts_period_ms > 0.0) {
         VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-        qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = NVK_FRAMES * 2;
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = NVK_FRAMES * NVK_TS_PAIRS * 2;
         if (vkCreateQueryPool(g_dev, &qi, NULL, &g_qpool) != VK_SUCCESS) g_qpool = VK_NULL_HANDLE;
     }
     return 1;
@@ -3019,6 +3350,9 @@ static int vk_init(void)
     if (!g_vu || !g_fu || !g_vu_sent || !g_fu_sent) return 0;
     for (i = 0; i < 16; i++) { g_generic[i][0] = g_generic[i][1] = g_generic[i][2] = 0.0f;
                                g_generic[i][3] = 1.0f; }
+    g_timing = env_on("RECOMP_VK_TIMING");
+    for (i = 0; i < NV2A_U_COUNT; i++)
+        g_uok[i] = (uint8_t)nv2a_uniform_msl_offset(i, &g_uoff[i], &g_ustride[i]);
     v = getenv("RECOMP_VK_SUBMIT_DRAWS");
     if (v && *v) g_submit_every = (uint32_t)atoi(v);
     memset(&s, 0, sizeof s);
@@ -3053,8 +3387,10 @@ static void vk_report(void)
         "%u textures made, %llu texture sets\n",
         (unsigned long long)g_n_draws, (unsigned long long)g_n_passes, (unsigned long long)g_n_frames,
         (unsigned long long)g_n_submits, g_n_progs, g_n_psos, g_n_tex, (unsigned long long)g_n_texsets);
-    LOG("alive: %u textures (of them %u render targets), %u programs; %.0f MB of image memory\n",
-        live_tex, live_rt, live_prog, (double)g_mem_total / (1024.0 * 1024.0));
+    LOG("alive: %u textures (of them %u render targets), %u programs; %.0f MB of image memory; "
+        "kept geometry %.0f MB in %.0f MB of buffers\n",
+        live_tex, live_rt, live_prog, (double)g_mem_total / (1024.0 * 1024.0),
+        (double)g_kept_used / 1048576.0, (double)g_kept_total / 1048576.0);
     LOG("building: %.0f ms compiling %u programs, %.0f ms making %u pipelines (slowest %.1f ms)\n",
         g_ms_compile, g_n_progs, g_ms_pso, g_n_psos, g_ms_pso_max);
     if (g_samples > 1) LOG("anti-aliasing: %d samples a pixel\n", g_samples);
@@ -3132,8 +3468,8 @@ static const Nv2aGfx g_vulkan = {
     vk_uniform_f, vk_uniform_i,
     vk_texture, vk_state, vk_state_invalidate,
     vk_vertices, vk_draw, vk_clear, vk_present, vk_report,
-    NULL, NULL, NULL, NULL, NULL,       /* kept vertex buffers: not here */
-    NULL,                               /* uniform_f_part */
+    vk_vbuf_new, vk_vbuf_free, vk_vbuf_fill, vk_vbuf_bind, vk_draw_indexed,
+    vk_uniform_f_part,
     vk_pipeline_ms,
     vk_cache_open, NULL,                /* builds on threads of its own */
     NULL,                               /* SMAA: not yet */
@@ -3143,4 +3479,474 @@ static const Nv2aGfx g_vulkan = {
     vk_tex_new_dxt,                     /* DXT as they are, where the GPU takes BC */
 };
 
-const Nv2aGfx *nv2a_gfx_vulkan(void) { return &g_vulkan; }
+
+/* ---- a thread of its own (RECOMP_VK_THREAD) -------------------------------------------
+ *
+ * The thread that walks the pushbuffer is the one this renderer is short of:
+ * at several thousand draws a frame it is busy all of the time, and a fifth
+ * of that is in here and in the driver. So the device can be run on a second
+ * thread. The walker's calls are written into a ring as records -- what was
+ * called, with copies of what it was given -- and that thread carries them
+ * out, in order, with the functions above exactly as they are.
+ *
+ * Calls that give something back (a new texture's handle, pixels read) wait
+ * for the ring to drain and for their own answer: they are the rare ones.
+ * prog_uses and target_texture only read tables that such calls write, and
+ * answer at once. A flip waits while the thread is more than a frame behind,
+ * so the picture never trails the title by more than that.
+ *
+ * RECOMP_VK_THREAD=0: everything on the caller's thread, as before.
+ */
+enum {
+    Q_WRAP = 1, Q_SYNC, Q_TARGET_FREE, Q_TARGET_BIND, Q_TEX_FREE, Q_PROG_FREE, Q_PROG_USE,
+    Q_UNIFORM_F, Q_UNIFORM_I, Q_TEXTURE, Q_STATE, Q_STATE_INV, Q_VERTICES, Q_DRAW, Q_CLEAR,
+    Q_PRESENT, Q_VBUF_FREE, Q_VBUF_FILL, Q_VBUF_BIND, Q_DRAW_INDEXED, Q_UNIFORM_PART
+};
+enum {
+    S_TARGET_NEW = 1, S_SNAPSHOT, S_TARGET_READ, S_TEX_NEW, S_TEX_READ, S_PROG_NEW, S_REPORT,
+    S_VBUF_NEW, S_CACHE_OPEN, S_SAMPLES, S_ZREV, S_TEX_NEW_DXT, S_VERTICES, S_VBUF_FILL
+};
+typedef struct {
+    int         what;
+    uint32_t    a, b, c, d;
+    int         i, j;
+    const void *p, *q, *r;
+    void       *out;
+    uint32_t    ret;
+    atomic_int  done;
+} QSync;
+
+#define Q_RING   (4u << 20)                  /* a power of two; small, to stay in the cache */
+#define Q_BIG    (Q_RING / 4)                /* more than this in one record: handed over in place */
+static uint8_t        *g_q;
+/* Each side's words on a cache line of their own: one shared line, written by
+ * both for every record, cost more than the calls the thread took over. For
+ * the same reason records are handed over a few kilobytes at a time (Q_BATCH)
+ * and the thread reports how far it is once a batch, not once a record. */
+#define Q_BATCH  4096u
+static _Alignas(64) uint64_t      g_q_wp;    /* the walker's: where the next record goes */
+static uint64_t                   g_q_sent;  /* the walker's: what it has handed over */
+static uint64_t                   g_q_rp_seen; /* the walker's: g_q_rp as last read */
+static uint32_t                   g_q_presents;
+static _Alignas(64) atomic_ullong g_q_pub;   /* written up to */
+static _Alignas(64) atomic_ullong g_q_rp;    /* carried out up to */
+static _Alignas(64) atomic_int    g_q_asleep;
+static atomic_uint                g_q_presented;
+static _Alignas(64) int           g_q_pad_ __attribute__((unused));
+static void q_flush(void);
+static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_q_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t        g_q_syncs, g_q_stalls;
+
+static void q_pause(int n)
+{
+    if (n < 200) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    } else {
+        struct timespec ts = { 0, 50 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* Everything written so far, handed to the thread now. */
+static void q_flush(void)
+{
+    if (g_q_sent == g_q_wp) return;
+    g_q_sent = g_q_wp;
+    atomic_store_explicit(&g_q_pub, g_q_wp, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_q_asleep, memory_order_seq_cst)) {
+        pthread_mutex_lock(&g_q_mu);
+        pthread_cond_signal(&g_q_cv);
+        pthread_mutex_unlock(&g_q_mu);
+    }
+}
+
+/* Room for a record of `n` bytes of payload: its payload's address. The
+ * record is not seen by the thread until it is handed over: by q_send() once
+ * a batch has gathered, by q_flush() at once. */
+static void *q_put(uint32_t op, uint32_t n)
+{
+    uint32_t size = (8u + n + 7u) & ~7u, pos = (uint32_t)(g_q_wp & (Q_RING - 1));
+    uint32_t *h;
+    int spins = 0;
+    if (pos + size > Q_RING) {
+        /* Not across the end: a record that says "from the start again". */
+        uint32_t left = Q_RING - pos;
+        if (g_q_wp + left - g_q_rp_seen > Q_RING) {
+            q_flush();
+            while (g_q_wp + left - (g_q_rp_seen = atomic_load_explicit(&g_q_rp, memory_order_acquire)) > Q_RING)
+                q_pause(spins++);
+        }
+        h = (uint32_t *)(g_q + pos);
+        h[0] = Q_WRAP; h[1] = left;
+        g_q_wp += left;
+        pos = 0;
+    }
+    if (g_q_wp + size - g_q_rp_seen > Q_RING) {
+        g_q_rp_seen = atomic_load_explicit(&g_q_rp, memory_order_acquire);
+        if (g_q_wp + size - g_q_rp_seen > Q_RING) {
+            q_flush();
+            g_q_stalls++;
+            while (g_q_wp + size - (g_q_rp_seen = atomic_load_explicit(&g_q_rp, memory_order_acquire)) > Q_RING)
+                q_pause(spins++);
+        }
+    }
+    h = (uint32_t *)(g_q + pos);
+    h[0] = op; h[1] = size;
+    g_q_wp += size;
+    return h + 2;
+}
+
+static void q_send(void)
+{
+    if (g_q_wp - g_q_sent >= Q_BATCH) q_flush();
+}
+
+static uint32_t q_sync(QSync *sy)
+{
+    QSync **slot = (QSync **)q_put(Q_SYNC, sizeof sy);
+    int spins = 0;
+    atomic_store(&sy->done, 0);
+    *slot = sy;
+    q_flush();
+    g_q_syncs++;
+    while (!atomic_load_explicit(&sy->done, memory_order_acquire)) q_pause(spins++);
+    return sy->ret;
+}
+
+static void q_do_sync(QSync *y)
+{
+    switch (y->what) {
+    case S_TARGET_NEW:  y->ret = vk_target_new(y->a, y->b); break;
+    case S_SNAPSHOT:    y->ret = vk_target_snapshot(y->a); break;
+    case S_TARGET_READ: y->ret = (uint32_t)vk_target_read(y->a, y->b, y->c, y->d, (uint32_t)y->i, y->j, y->out); break;
+    case S_TEX_NEW:     y->ret = vk_tex_new(y->a, y->b, y->p, (const Nv2aSampler *)y->q); break;
+    case S_TEX_NEW_DXT: y->ret = vk_tex_new_dxt(y->a, y->b, y->i, y->p, (const Nv2aSampler *)y->q); break;
+    case S_TEX_READ:    y->ret = (uint32_t)vk_tex_read(y->a, y->b, y->c, y->out); break;
+    case S_PROG_NEW:    y->ret = vk_prog_new((const char *)y->p, (const char *)y->q, (const char *)y->r); break;
+    case S_REPORT:      vk_report(); break;
+    case S_VBUF_NEW:    y->ret = vk_vbuf_new(y->i); break;
+    case S_CACHE_OPEN:  vk_cache_open((const char *)y->p, (const char *)y->q); break;
+    case S_SAMPLES:     y->ret = (uint32_t)vk_samples(y->i); break;
+    case S_ZREV:        y->ret = (uint32_t)vk_zrev(y->i); break;
+    case S_VERTICES:    vk_vertices((const float *)y->p, y->a, y->b, (const int *)y->q, y->c,
+                                    (const float (*)[4])y->r); break;
+    case S_VBUF_FILL:   vk_vbuf_fill(y->a, (const float *)y->p, y->b, y->q, y->c); break;
+    default: break;
+    }
+    atomic_store_explicit(&y->done, 1, memory_order_release);
+}
+
+typedef struct { uint32_t nverts, stride, const_mask; int attr_at[16]; float const_attr[16][4]; } QVerts;
+typedef struct { uint32_t vb, stride, const_mask; int attr_at[16]; float const_attr[16][4]; } QBind;
+typedef struct { unsigned mask; float rgba[4]; float depth; uint32_t stencil; int has_rect; uint32_t rect[4]; } QClear;
+
+static void *q_main(void *arg)
+{
+    uint64_t rp = 0;
+    (void)arg;
+    for (;;) {
+        uint64_t pub = atomic_load_explicit(&g_q_pub, memory_order_acquire);
+        if (rp == pub) {
+            int spins;
+            /* Nothing to do. The walker is the slower of the two, so this is
+             * half of this thread's time: spent turning in place it heats the
+             * device until the walker's core is slowed. A moment of that,
+             * then short naps -- the walker is a batch or two further on
+             * after each, and pays nothing to wake this up -- and after a few
+             * milliseconds of those a proper sleep. */
+            for (spins = 0; spins < 300 && rp == pub; spins++) {
+                if (spins < 200) {
+#if defined(__aarch64__)
+                    __asm__ __volatile__("yield");
+#endif
+                } else {
+                    struct timespec nap = { 0, 40 * 1000 };
+                    nanosleep(&nap, NULL);
+                }
+                pub = atomic_load_explicit(&g_q_pub, memory_order_acquire);
+            }
+            if (rp == pub) {
+                struct timespec ts;
+                pthread_mutex_lock(&g_q_mu);
+                atomic_store_explicit(&g_q_asleep, 1, memory_order_seq_cst);
+                if (atomic_load_explicit(&g_q_pub, memory_order_seq_cst) == rp) {
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 2 * 1000 * 1000;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                    pthread_cond_timedwait(&g_q_cv, &g_q_mu, &ts);
+                }
+                atomic_store_explicit(&g_q_asleep, 0, memory_order_seq_cst);
+                pthread_mutex_unlock(&g_q_mu);
+                continue;
+            }
+        }
+        while (rp != pub) {
+            const uint32_t *h = (const uint32_t *)(g_q + (uint32_t)(rp & (Q_RING - 1)));
+            const uint32_t *a = h + 2;
+            switch (h[0]) {
+            case Q_WRAP: break;
+            case Q_SYNC: { QSync *y; memcpy(&y, a, sizeof y); q_do_sync(y); break; }
+            case Q_TARGET_FREE: vk_target_free(a[0]); break;
+            case Q_TARGET_BIND: vk_target_bind(a[0]); break;
+            case Q_TEX_FREE:    vk_tex_free(a[0]); break;
+            case Q_PROG_FREE:   vk_prog_free(a[0]); break;
+            case Q_PROG_USE:    vk_prog_use(a[0]); break;
+            case Q_UNIFORM_F:   vk_uniform_f((int)a[0], (const float *)(a + 2), (int)a[1]); break;
+            case Q_UNIFORM_I:   vk_uniform_i((int)a[0], (int)a[1]); break;
+            case Q_UNIFORM_PART: (void)vk_uniform_f_part(NV2A_U_C, (int)a[0], (const float *)(a + 2), (int)a[1]); break;
+            case Q_TEXTURE:     vk_texture((int)a[0], a[1]); break;
+            case Q_STATE:       vk_state((const Nv2aRenderState *)a); break;
+            case Q_STATE_INV:   vk_state_invalidate(); break;
+            case Q_VERTICES: {
+                const QVerts *v = (const QVerts *)a;
+                vk_vertices((const float *)(v + 1), v->nverts, v->stride, v->attr_at, v->const_mask,
+                            v->const_attr);
+                break;
+            }
+            case Q_DRAW:        vk_draw((int)a[0], a[1]); break;
+            case Q_CLEAR: {
+                const QClear *c = (const QClear *)a;
+                vk_clear(c->mask, c->rgba, c->depth, c->stencil, c->has_rect ? c->rect : NULL);
+                break;
+            }
+            case Q_PRESENT:
+                vk_present(a[0], a[1], a[2]);
+                atomic_fetch_add_explicit(&g_q_presented, 1, memory_order_release);
+                break;
+            case Q_VBUF_FREE:   vk_vbuf_free(a[0]); break;
+            case Q_VBUF_FILL:
+                /* vb, vbytes, ibytes, then the vertices (padded to 8) and the indices */
+                vk_vbuf_fill(a[0], a[1] ? (const float *)(a + 4) : NULL, a[1],
+                             a[2] ? (const uint8_t *)(a + 4) + ((a[1] + 7u) & ~7u) : NULL, a[2]);
+                break;
+            case Q_VBUF_BIND: {
+                const QBind *b = (const QBind *)a;
+                vk_vbuf_bind(b->vb, b->stride, b->attr_at, b->const_mask, b->const_attr);
+                break;
+            }
+            case Q_DRAW_INDEXED: vk_draw_indexed((int)a[0], a[1], (int)a[2]); break;
+            default: break;
+            }
+            rp += h[1];
+            /* Synchronous calls and flips are waited for: they see it at once. */
+            if (h[0] == Q_SYNC || h[0] == Q_PRESENT || rp == pub)
+                atomic_store_explicit(&g_q_rp, rp, memory_order_release);
+        }
+    }
+    return NULL;
+}
+
+static void q1(uint32_t op, uint32_t x) { uint32_t *a = (uint32_t *)q_put(op, 4); a[0] = x; q_send(); }
+static void q2(uint32_t op, uint32_t x, uint32_t y)
+{ uint32_t *a = (uint32_t *)q_put(op, 8); a[0] = x; a[1] = y; q_send(); }
+
+static uint32_t mt_target_new(uint32_t pw, uint32_t ph)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_TARGET_NEW; y.a = pw; y.b = ph; return q_sync(&y); }
+static void mt_target_free(uint32_t h) { q1(Q_TARGET_FREE, h); }
+static void mt_target_bind(uint32_t h) { q1(Q_TARGET_BIND, h); q_flush(); }
+static uint32_t mt_target_snapshot(uint32_t h)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_SNAPSHOT; y.a = h; return q_sync(&y); }
+static int mt_target_read(uint32_t h, uint32_t x, uint32_t yy, uint32_t w, uint32_t ht, int bgra, void *out)
+{
+    QSync y; memset(&y, 0, sizeof y);
+    y.what = S_TARGET_READ; y.a = h; y.b = x; y.c = yy; y.d = w; y.i = (int)ht; y.j = bgra; y.out = out;
+    return (int)q_sync(&y);
+}
+static uint32_t mt_tex_new(uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_TEX_NEW; y.a = w; y.b = h; y.p = rgba; y.q = s; return q_sync(&y); }
+static uint32_t mt_tex_new_dxt(uint32_t w, uint32_t h, int dxt, const void *blocks, const Nv2aSampler *s)
+{
+    QSync y; memset(&y, 0, sizeof y);
+    y.what = S_TEX_NEW_DXT; y.a = w; y.b = h; y.i = dxt; y.p = blocks; y.q = s;
+    return q_sync(&y);
+}
+static void mt_tex_free(uint32_t h) { q1(Q_TEX_FREE, h); }
+static int mt_tex_read(uint32_t h, uint32_t w, uint32_t ht, void *bgra)
+{
+    QSync y; memset(&y, 0, sizeof y);
+    y.what = S_TEX_READ; y.a = h; y.b = w; y.c = ht; y.out = bgra;
+    return (int)q_sync(&y);
+}
+static uint32_t mt_prog_new(const char *v, const char *f, const char *what)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_PROG_NEW; y.p = v; y.q = f; y.r = what; return q_sync(&y); }
+static void mt_prog_free(uint32_t h) { q1(Q_PROG_FREE, h); }
+static void mt_prog_use(uint32_t h) { q1(Q_PROG_USE, h); }
+static void mt_uniform_f(int id, const float *v, int n)
+{
+    const Nv2aUniformDesc *d;
+    uint32_t per, *a;
+    if (id < 0 || id >= NV2A_U_COUNT || !v || n <= 0) return;
+    d = &nv2a_uniform_desc[id];
+    if (n > d->count) n = d->count;
+    per = d->type == NV2A_UT_FLOAT ? 4u : d->type == NV2A_UT_VEC2 ? 8u : d->type == NV2A_UT_VEC3 ? 12u : 16u;
+    if (id != NV2A_U_C) {
+        /* The front half sends a program's uniforms again whenever the
+         * program changes, as OpenGL needs; here there is one set for all of
+         * them, so what was sent last time need not cross to the thread. */
+        static float *last[NV2A_U_COUNT];
+        static int    last_n[NV2A_U_COUNT];
+        if (!last[id]) last[id] = (float *)calloc((size_t)d->count, 16);
+        if (last[id]) {
+            if (last_n[id] >= n && memcmp(last[id], v, per * (size_t)n) == 0) return;
+            memcpy(last[id], v, per * (size_t)n);
+            if (last_n[id] < n) last_n[id] = n;
+        }
+    }
+    a = (uint32_t *)q_put(Q_UNIFORM_F, 8 + per * (uint32_t)n);
+    a[0] = (uint32_t)id; a[1] = (uint32_t)n;
+    memcpy(a + 2, v, per * (size_t)n);
+    q_send();
+}
+static int mt_uniform_f_part(int id, int first, const float *v, int n)
+{
+    uint32_t *a;
+    if (id != NV2A_U_C || !v || first < 0 || n <= 0) return 0;
+    if (first >= NV2A_VSH_NUM_CONSTS) return 1;
+    if (first + n > NV2A_VSH_NUM_CONSTS) n = NV2A_VSH_NUM_CONSTS - first;
+    a = (uint32_t *)q_put(Q_UNIFORM_PART, 8 + 16u * (uint32_t)n);
+    a[0] = (uint32_t)first; a[1] = (uint32_t)n;
+    memcpy(a + 2, v, 16 * (size_t)n);
+    q_send();
+    return 1;
+}
+static void mt_uniform_i(int id, int v)
+{
+    static int last[NV2A_U_COUNT], sent[NV2A_U_COUNT];
+    if (id >= 0 && id < NV2A_U_COUNT) {
+        if (sent[id] && last[id] == v) return;
+        sent[id] = 1; last[id] = v;
+    }
+    q2(Q_UNIFORM_I, (uint32_t)id, (uint32_t)v);
+}
+static void mt_texture(int unit, uint32_t tex) { q2(Q_TEXTURE, (uint32_t)unit, tex); }
+static void mt_state(const Nv2aRenderState *rs)
+{ memcpy(q_put(Q_STATE, sizeof *rs), rs, sizeof *rs); q_send(); }
+static void mt_state_invalidate(void) { (void)q_put(Q_STATE_INV, 0); q_send(); }
+static void mt_vertices(const float *v, uint32_t nverts, uint32_t stride_floats, const int attr_at[16],
+                        uint32_t const_mask, const float const_attr[16][4])
+{
+    uint32_t bytes = nverts * stride_floats * 4u;
+    QVerts *q;
+    if (bytes > Q_BIG) {
+        QSync y; memset(&y, 0, sizeof y);
+        y.what = S_VERTICES; y.p = v; y.a = nverts; y.b = stride_floats; y.q = attr_at; y.c = const_mask;
+        y.r = const_attr;
+        q_sync(&y);
+        return;
+    }
+    q = (QVerts *)q_put(Q_VERTICES, (uint32_t)sizeof *q + bytes);
+    q->nverts = nverts; q->stride = stride_floats; q->const_mask = const_mask;
+    memcpy(q->attr_at, attr_at, sizeof q->attr_at);
+    memcpy(q->const_attr, const_attr, sizeof q->const_attr);
+    if (bytes) memcpy(q + 1, v, bytes);
+    q_send();
+}
+static void mt_draw(int prim, uint32_t count) { q2(Q_DRAW, (uint32_t)prim, count); }
+static void mt_clear(unsigned mask, const float rgba[4], float depth, uint32_t stencil, const uint32_t rect[4])
+{
+    QClear *c = (QClear *)q_put(Q_CLEAR, sizeof *c);
+    c->mask = mask; memcpy(c->rgba, rgba, sizeof c->rgba); c->depth = depth; c->stencil = stencil;
+    c->has_rect = rect != NULL;
+    if (rect) memcpy(c->rect, rect, sizeof c->rect);
+    q_send();
+}
+static void mt_present(uint32_t h, uint32_t pw, uint32_t ph)
+{
+    uint32_t *a = (uint32_t *)q_put(Q_PRESENT, 12);
+    int spins = 0;
+    a[0] = h; a[1] = pw; a[2] = ph;
+    q_flush();
+    g_q_presents++;
+    /* Not more than a frame ahead of what has been drawn. */
+    while (g_q_presents - atomic_load_explicit(&g_q_presented, memory_order_acquire) > 1) q_pause(spins++);
+}
+static void mt_report(void) { QSync y; memset(&y, 0, sizeof y); y.what = S_REPORT; q_sync(&y); }
+static uint32_t mt_vbuf_new(int stream)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_VBUF_NEW; y.i = stream; return q_sync(&y); }
+static void mt_vbuf_free(uint32_t h) { q1(Q_VBUF_FREE, h); }
+static void mt_vbuf_fill(uint32_t h, const float *v, uint32_t vbytes, const void *idx, uint32_t ibytes)
+{
+    uint32_t vb = v ? vbytes : 0, ib = idx ? ibytes : 0, vpad = (vb + 7u) & ~7u, *a;
+    if (vpad + ib > Q_BIG) {
+        QSync y; memset(&y, 0, sizeof y);
+        y.what = S_VBUF_FILL; y.a = h; y.p = v; y.b = vbytes; y.q = idx; y.c = ibytes;
+        q_sync(&y);
+        return;
+    }
+    a = (uint32_t *)q_put(Q_VBUF_FILL, 16 + vpad + ib);
+    a[0] = h; a[1] = vb; a[2] = ib; a[3] = 0;
+    if (vb) memcpy(a + 4, v, vb);
+    if (ib) memcpy((uint8_t *)(a + 4) + vpad, idx, ib);
+    q_send();
+}
+static void mt_vbuf_bind(uint32_t h, uint32_t stride_floats, const int attr_at[16], uint32_t const_mask,
+                         const float const_attr[16][4])
+{
+    QBind *b = (QBind *)q_put(Q_VBUF_BIND, sizeof *b);
+    b->vb = h; b->stride = stride_floats; b->const_mask = const_mask;
+    memcpy(b->attr_at, attr_at, sizeof b->attr_at);
+    memcpy(b->const_attr, const_attr, sizeof b->const_attr);
+    q_send();
+}
+static void mt_draw_indexed(int prim, uint32_t count, int idx32)
+{
+    uint32_t *a = (uint32_t *)q_put(Q_DRAW_INDEXED, 12);
+    a[0] = (uint32_t)prim; a[1] = count; a[2] = (uint32_t)idx32;
+    q_send();
+}
+static void mt_cache_open(const char *dir, const char *tag)
+{ QSync y; memset(&y, 0, sizeof y); y.what = S_CACHE_OPEN; y.p = dir; y.q = tag; q_sync(&y); }
+static int mt_samples(int n) { QSync y; memset(&y, 0, sizeof y); y.what = S_SAMPLES; y.i = n; return (int)q_sync(&y); }
+static int mt_zrev(int want) { QSync y; memset(&y, 0, sizeof y); y.what = S_ZREV; y.i = want; return (int)q_sync(&y); }
+
+/* The device up on the caller's thread, then the thread that takes over. */
+static int mt_init(void)
+{
+    pthread_t t;
+    pthread_attr_t a;
+    if (!vk_init()) return 0;
+    g_q = (uint8_t *)malloc(Q_RING);
+    if (!g_q) return 0;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 8u << 20);         /* glslang, at a program's first use */
+    if (pthread_create(&t, &a, q_main, NULL) != 0) { pthread_attr_destroy(&a); return 0; }
+    pthread_attr_destroy(&a);
+#if defined(__ANDROID__) || defined(__linux__)
+    pthread_setname_np(t, "nv2a-vulkan");
+#endif
+    LOG("drawing on a thread of its own (RECOMP_VK_THREAD=0: on the caller's)\n");
+    return 1;
+}
+
+static const Nv2aGfx g_vulkan_mt = {
+    "vulkan", NV2A_LANG_VK, 0,
+    mt_init,
+    mt_target_new, mt_target_free, mt_target_bind, vk_target_texture,
+    mt_target_snapshot, mt_target_read, vk_target_read_depth,
+    mt_tex_new, mt_tex_free, mt_tex_read,
+    mt_prog_new, mt_prog_free, vk_prog_uses, mt_prog_use,
+    mt_uniform_f, mt_uniform_i,
+    mt_texture, mt_state, mt_state_invalidate,
+    mt_vertices, mt_draw, mt_clear, mt_present, mt_report,
+    mt_vbuf_new, mt_vbuf_free, mt_vbuf_fill, mt_vbuf_bind, mt_draw_indexed,
+    mt_uniform_f_part,
+    vk_pipeline_ms,
+    mt_cache_open, NULL,
+    NULL,                               /* SMAA: not yet */
+    vk_samples_max, mt_samples,
+    mt_zrev,
+    vk_gpu_ms,
+    mt_tex_new_dxt,
+};
+
+const Nv2aGfx *nv2a_gfx_vulkan(void)
+{
+    /* On a thread of its own unless told not to: at 6,459 draws a frame the
+     * tablet went from 37 frames a second to 49 with it. */
+    const char *v = getenv("RECOMP_VK_THREAD");
+    return (v && v[0] == '0') ? &g_vulkan : &g_vulkan_mt;
+}

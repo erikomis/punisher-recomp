@@ -3920,8 +3920,21 @@ static uint32_t tex_sample(uint32_t color, const uint8_t *src, uint32_t bytes, i
       if (full < 0) full = getenv("RECOMP_GL_TEXHASH_FULL") ? 1 : 0;
       if (full) step = 1; }
     hash = color * 2654435761u;
-    for (i = 0; i < bytes && step; i += step)
-        hash = hash * 31u + src[i];
+    if (step > 1 && bytes) {
+        /* hash = hash * 31 + byte over the samples, as one sum of bytes times
+         * powers of 31: the same number, without each step waiting for the
+         * one before it. This runs for every textured draw. */
+        static uint32_t pw[130];
+        uint32_t m = (bytes - 1) / step + 1, sum = 0, k;
+        if (!pw[0]) { pw[0] = 1; for (k = 1; k < 130; k++) pw[k] = pw[k - 1] * 31u; }
+        if (m < 130) {
+            for (k = 0, i = 0; k < m; k++, i += step) sum += src[i] * pw[m - 1 - k];
+            hash = hash * pw[m] + sum;
+        } else
+            for (i = 0; i < bytes; i += step) hash = hash * 31u + src[i];
+    } else
+        for (i = 0; i < bytes && step; i += step)
+            hash = hash * 31u + src[i];
     hash = hash * 31u + bytes;
     if (bias) hash ^= 0x9E3779B9u;   /* a different upload */
     return hash;
@@ -4239,7 +4252,16 @@ static uint32_t upload_texture_inner(const TexStage *t)
         uint32_t n = 256u >> ((t->palette >> 2) & 3), k;
         g_dec_palette = (const uint32_t *)guest(resolve(t->palette & ~0x3Fu));
         g_dec_palette_n = n;
-        for (k = 0; k < n; k++) hash = hash * 31u + g_dec_palette[k];
+        /* hash = hash * 31 + entry, over the table -- as one sum of entries
+         * times powers of 31, which is the same number and which a compiler
+         * turns into a few vector multiplies. Done an entry at a time, each
+         * waiting for the last, this was a tenth of the render thread: it is
+         * every lookup of a paletted texture, and this title's are. */
+        { static uint32_t pw[257];
+          uint32_t sum = 0;
+          if (!pw[0]) { pw[0] = 1; for (k = 1; k <= 256; k++) pw[k] = pw[k - 1] * 31u; }
+          for (k = 0; k < n; k++) sum += g_dec_palette[k] * pw[n - 1 - k];
+          hash = hash * pw[n] + sum; }
     }
     key = (t->offset ^ (w << 16) ^ (h << 4) ^ t->color) * 2246822519u;
     for (i = 0; i < TEX_CACHE; i++) {
@@ -5868,9 +5890,40 @@ static int texgen_note(uint32_t n)
 }
 
 static void do_draw_body(void);
+/*
+ * RECOMP_GL_REPEATS=1: how many draws repeat the one before -- no method
+ * between them but the geometry's own (arrays, begin/end, indices), or
+ * methods that only wrote a register the value it already held -- said every
+ * 600 flips. What a path that skipped the unchanged state for such a draw
+ * would be worth. Counting only; nothing is drawn differently.
+ */
+static int      g_rep_on = -1;
+static uint32_t g_rep_other, g_rep_changed, g_rep_shadow[0x2000 / 4];
+static uint64_t g_rep_draws, g_rep_nometh, g_rep_samevals, g_rep_flip0;
+static void rep_method(uint32_t method, uint32_t param)
+{
+    method &= 0x1FFCu;
+    if (method >= 0x1720 && method < 0x1820) return;           /* the geometry's own */
+    g_rep_other++;
+    if (g_rep_shadow[method / 4] != param) { g_rep_shadow[method / 4] = param; g_rep_changed++; }
+}
+static void rep_draw(void)
+{
+    g_rep_draws++;
+    if (!g_rep_other) g_rep_nometh++;
+    else if (!g_rep_changed) g_rep_samevals++;
+    g_rep_other = g_rep_changed = 0;
+    if (S.flips >= g_rep_flip0 + 600) {
+        fprintf(stderr, "  [GL] repeats: of %llu draws in 600 flips, %llu had no state method before them and "
+                "%llu only methods that wrote a value already there\n", (unsigned long long)g_rep_draws,
+                (unsigned long long)g_rep_nometh, (unsigned long long)g_rep_samevals);
+        g_rep_draws = g_rep_nometh = g_rep_samevals = 0; g_rep_flip0 = S.flips;
+    }
+}
 /* A draw, timed whole for the profile (it has a great many ways out). */
 static void do_draw(void)
 {
+    if (g_rep_on > 0) rep_draw();
     if (PROF_ON()) {
         double t0 = prof_now();
         do_draw_body();
@@ -7745,7 +7798,10 @@ static void do_draw_body(void)
      * finished by then, so any writer the watch reports is the culprit. */
     /* Punisher port: JSRF's sine-table probe reads that title's 0x264BA4,
      * which here is unrelated data. Kept only behind JSRF_SINTAB_PROBE. */
-    if (getenv("JSRF_SINTAB_PROBE"))
+    /* Asked once: this is every draw, and getenv walks the environment. */
+    { static int probe_st = -1;
+      if (probe_st < 0) probe_st = getenv("JSRF_SINTAB_PROBE") ? 1 : 0;
+      if (probe_st)
     { static double last_st; static int armed_st = -1;
       extern uint32_t g_recomp_watch_lo, g_recomp_watch_span;
       uint32_t tab = *(const uint32_t *)guest(0x264BA4);
@@ -7776,7 +7832,7 @@ static void do_draw_body(void)
                       cos(2.0 * 3.14159265358979323846 * first / 4096.0));
           fprintf(stderr, "\n");
           fflush(stderr);
-      } }
+      } } }
 
     /* [PIPE] -- how much geometry each transform path draws, and how big.
      *
@@ -11812,9 +11868,53 @@ void nv2a_gl_indices(uint32_t method, const uint32_t *p, uint32_t n)
     }
 }
 
+/*
+ * A run of SET_TRANSFORM_CONSTANT words, as the executor hands them over
+ * (nv2a_pb_exec_constants): what nv2a_gl_method does with each of them, with
+ * the checks that cannot change inside a run made once. `noninc` is of no
+ * consequence here -- either way a word goes where the load pointer is, and
+ * the pointer moves on.
+ *
+ * The debugging switches that watch single words (RECOMP_GL_WATCH_CONST,
+ * RECOMP_GL_CONST_OWNER, RECOMP_GL_METHTRACE) take the words one by one as
+ * before, and so does RECOMP_GL_CONST_RUN=0.
+ */
+void nv2a_gl_constants(uint32_t method, const uint32_t *p, uint32_t n, int noninc)
+{
+    static int slow = -1;
+    uint32_t i, load, sub;
+    if (slow < 0) {
+        const char *v = getenv("RECOMP_GL_CONST_RUN");
+        slow = (v && *v == '0') || getenv("RECOMP_GL_WATCH_CONST") || getenv("RECOMP_GL_CONST_OWNER")
+            || getenv("RECOMP_GL_METHTRACE");
+    }
+    if (slow || !S.const_attr_init) {
+        for (i = 0; i < n; i++) nv2a_gl_method(noninc ? method : method + 4u * i, p[i]);
+        return;
+    }
+    if (!n || !nv2a_gl_enabled() || g_failed) return;
+    if (g_rep_on > 0) g_rep_other++;
+    load = S.const_load; sub = S.const_sub;
+    for (i = 0; i < n; i++) {
+        if (load < NV2A_VSH_NUM_CONSTS && memcmp(&S.u.c[load][sub], &p[i], 4) != 0) {
+            memcpy(&S.u.c[load][sub], &p[i], 4);
+            const_changed(load);
+            if (g_rep_on > 0) g_rep_changed++;
+        }
+        if (++sub == 4) { sub = 0; load++; }
+    }
+    S.const_load = load; S.const_sub = sub;
+    S.consts_dirty = 1;
+    S.consts_since_geom = 1;
+}
+
 void nv2a_gl_method(uint32_t method, uint32_t param)
 {
     if (!nv2a_gl_enabled() || g_failed) return;
+    if (g_rep_on) {
+        if (g_rep_on < 0) g_rep_on = getenv("RECOMP_GL_REPEATS") ? 1 : 0;
+        if (g_rep_on) rep_method(method, param);
+    }
     methval_note(method, param);
     methtrace_note(method, param);
 

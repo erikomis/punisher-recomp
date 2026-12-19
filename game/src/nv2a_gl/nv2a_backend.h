@@ -269,8 +269,7 @@ int nv2a_uniform_vk_block(char *buf, int cap, int frag, int binding, int as_ssbo
 typedef struct {
     uint32_t stride;          /* floats per vertex */
     uint32_t mask;            /* bit N: attribute N comes from the array */
-    uint32_t pad[2];          /* Vulkan: pad[0] is the float index of vertex 0
-                                 in the buffer (Metal binds at an offset) */
+    uint32_t pad[2];
     uint32_t off[16];         /* float offset of each, within a vertex */
     float    value[16][4];    /* the others: one value for the whole draw */
 } Nv2aMslAttrTable;

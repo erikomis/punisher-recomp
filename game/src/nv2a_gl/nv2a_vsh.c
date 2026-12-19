@@ -1505,9 +1505,11 @@ int nv2a_vsh_emit_msl(const Nv2aVshProgram *p, char *buf, int bufsize)
  *     Metal struct has it), so the body reads them by their bare names with
  *     no #defines at all; c[] is a block of its own;
  *   - the inputs are pulled: one storage buffer of packed floats and the
- *     Nv2aMslAttrTable as a block, exactly as Metal -- except that the table
- *     also says where vertex 0 is (nv_base, the struct's pad[0]): the
- *     backend binds a whole buffer rather than one at an offset;
+ *     Nv2aMslAttrTable as a block, exactly as Metal -- except that the
+ *     backend binds a whole buffer rather than one at an offset, and says
+ *     where vertex 0 is in it (in floats) as the draw's first instance:
+ *     gl_InstanceIndex. That costs a draw nothing, where a member of the
+ *     table would have every draw upload the table and bind it again;
  *   - the varyings are ordinary outputs at locations 0..6, which the
  *     fragment emitter repeats (nv2a_psh.c).
  *
@@ -1546,14 +1548,14 @@ static void vk_vertex_head(SB *sb, uint16_t inputs_read)
         "layout(std140, set = %d, binding = %d) uniform Nv2aAttrTable {\n"
         "    uint  nv_stride;     // floats per vertex\n"
         "    uint  nv_mask;       // bit N: attribute N comes from the array\n"
-        "    uint  nv_base;       // where vertex 0 starts in nv_vb, in floats\n"
-        "    uint  nv_pad;\n"
+        "    uint  nv_pad0;\n"
+        "    uint  nv_pad1;\n"
         "    uvec4 nv_off[4];     // where each sits within a vertex, in floats\n"
         "    vec4  nv_value[16];  // the rest: one value for the whole draw\n"
         "};\n"
         "vec4 nv_attr(uint i) {\n"
         "    if ((nv_mask & (1u << i)) != 0u) {\n"
-        "        uint p = nv_base + uint(gl_VertexIndex) * nv_stride + nv_off[i >> 2u][i & 3u];\n"
+        "        uint p = uint(gl_InstanceIndex) + uint(gl_VertexIndex) * nv_stride + nv_off[i >> 2u][i & 3u];\n"
         "        return vec4(nv_vb[p], nv_vb[p + 1u], nv_vb[p + 2u], nv_vb[p + 3u]);\n"
         "    }\n"
         "    return nv_value[i];\n"

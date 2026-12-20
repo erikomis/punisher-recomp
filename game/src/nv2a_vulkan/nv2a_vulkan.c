@@ -62,10 +62,21 @@
 
 #if defined(__ANDROID__)
 #  define VK_USE_PLATFORM_ANDROID_KHR 1
+#elif defined(_WIN32)
+#  define VK_USE_PLATFORM_WIN32_KHR 1
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
 #endif
 #include <vulkan/vulkan.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
+#if defined(_WIN32)
+#  include <SDL.h>
+#  include <SDL_vulkan.h>
+#else
+#  include <SDL2/SDL.h>
+#  include <SDL2/SDL_vulkan.h>
+#endif
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
 
@@ -74,7 +85,9 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-#include <unistd.h>
+#if !defined(_WIN32)
+#  include <unistd.h>
+#endif
 #include <pthread.h>
 
 #include "../nv2a_gl/nv2a_backend.h"
@@ -93,8 +106,13 @@
  *
  * The instance and the surface are made here; the host makes neither.
  */
+#if defined(_MSC_VER)
+void *nv_window_sdl(void);
+int   nv_window_visible(void);
+#else
 void *nv_window_sdl(void) __attribute__((weak));
 int   nv_window_visible(void) __attribute__((weak));
+#endif
 int   nv2a_wide_scene(void);
 float nv2a_wide_aspect(void);
 
@@ -137,7 +155,9 @@ static uint32_t         g_qfam;
 static VkPhysicalDeviceProperties       g_props;
 static VkPhysicalDeviceMemoryProperties g_memp;
 static VkFormat         g_ds_fmt;            /* depth + stencil */
-static int              g_has_clamp, g_has_aniso, g_has_bc;
+static int              g_has_clamp, g_has_aniso, g_has_bc, g_has_push_desc;
+static int              g_is_mali, g_is_adreno, g_is_desktop;
+static PFN_vkCmdPushDescriptorSetKHR p_CmdPushDescriptorSetKHR;
 static uint32_t         g_ualign = 256;      /* uniform / storage offset alignment */
 static VkDescriptorType g_ubo_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 static VkPipelineCache  g_pcache;
@@ -276,19 +296,32 @@ static void mem_free(MemRef *r)
     }   /* else: the list is full, and this range is lost to the block */
 }
 
-/* A buffer the CPU writes, with memory of its own, mapped for good. */
-static int buffer_new(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *buf,
-                      VkDeviceMemory *mem, void **map)
+/* A buffer the CPU writes (or reads back when host_read != 0), mapped for good.
+ *
+ * - GPU-read / CPU-write (arenas, kept geometry, index/staging buffers):
+ *   prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR/SAM on Windows
+ *   desktop GPUs and unified memory on Android SoCs), then write-combined
+ *   HOST_VISIBLE | HOST_COHERENT (faster over PCIe than HOST_CACHED).
+ * - CPU-readback (host_read != 0): prefer HOST_CACHED so CPU reads are cached. */
+static int buffer_new_ex(VkDeviceSize size, VkBufferUsageFlags usage, int host_read,
+                         VkBuffer *buf, VkDeviceMemory *mem, void **map)
 {
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     VkMemoryRequirements rq;
-    int type;
+    int type = -1;
     bi.size = size; bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(g_dev, &bi, NULL, buf) != VK_SUCCESS) return 0;
     vkGetBufferMemoryRequirements(g_dev, *buf, &rq);
-    type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                                       | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (host_read) {
+        type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                           | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                           | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    } else {
+        type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                           | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                           | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (type < 0)
         type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     ai.allocationSize = rq.size; ai.memoryTypeIndex = (uint32_t)type;
@@ -301,6 +334,12 @@ static int buffer_new(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *buf
         *buf = VK_NULL_HANDLE; return 0;
     }
     return 1;
+}
+
+static int buffer_new(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *buf,
+                      VkDeviceMemory *mem, void **map)
+{
+    return buffer_new_ex(size, usage, 0, buf, mem, map);
 }
 
 /* An image and a view of all of it. */
@@ -440,6 +479,9 @@ static struct {
     VkDescriptorSet set0;
     uint32_t dyn[4];
     uint32_t tex[4];
+    VkBuffer ibuf;
+    uint32_t ioff;
+    VkIndexType itype;
     int      valid;
 } E;
 
@@ -498,7 +540,13 @@ static int      g_frame_open;
 static VkCommandBuffer g_cb, g_up;       /* main and upload, while recording */
 static int      g_in_pass;
 static VkFence  g_wait_fence;
-static uint32_t g_draws_since_submit, g_submit_every = 300;
+/* Android mobile tilers: submit at 1500 draws to cut kgsl/Mali ioctls and tile
+ * flushes (5x fewer submits than 300); desktop Windows/Linux: 0 (one submit/frame). */
+#if defined(__ANDROID__)
+static uint32_t g_draws_since_submit, g_submit_every = 1500;
+#else
+static uint32_t g_draws_since_submit, g_submit_every = 0;
+#endif
 
 static struct { uint32_t t[4]; VkDescriptorSet set; } g_tsmap[NVK_TEXSET_MAP];
 
@@ -823,7 +871,13 @@ static int enc_begin(void)
     }
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     ca.loadOp = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+#if defined(__ANDROID__)
+    /* On mobile TBDR GPUs, resolve MSAA samples in tile memory without
+     * spilling the multisampled attachment out to DRAM. */
+    ca.storeOp = rt->mscol ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+#else
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+#endif
     memcpy(ca.clearValue.color.float32, g_pending_clear.rgba, sizeof g_pending_clear.rgba);
     da.imageView = rt->dsv;
     da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -846,6 +900,7 @@ static int enc_begin(void)
     vkCmdSetViewport(g_cb, 0, 1, &vp);
     g_in_pass = 1;
     E.valid = 0;
+    E.ibuf = VK_NULL_HANDLE;
     g_n_passes++;
     return 1;
 }
@@ -1075,9 +1130,17 @@ static void vk_tex_free(uint32_t hnd)
     t->img = VK_NULL_HANDLE; t->view = VK_NULL_HANDLE;
     t->used = 0;
     for (u = 0; u < 4; u++) if (g_bound[u] == hnd) g_bound[u] = 0;
-    /* Its handle may be given out again this frame: no set made for the old
-     * image may be found under it. */
-    memset(g_tsmap, 0, sizeof g_tsmap);
+    /* Its handle may be given out again this frame: clear only cached sets
+     * that referenced this handle rather than wiping the entire map. */
+    {
+        uint32_t i;
+        for (i = 0; i < NVK_TEXSET_MAP; i++) {
+            if (!g_tsmap[i].set) continue;
+            if (g_tsmap[i].t[0] == hnd || g_tsmap[i].t[1] == hnd
+                || g_tsmap[i].t[2] == hnd || g_tsmap[i].t[3] == hnd)
+                g_tsmap[i].set = VK_NULL_HANDLE;
+        }
+    }
     E.tex[0] = 0xFFFFFFFFu;
 }
 
@@ -1098,7 +1161,7 @@ static int read_texture(NvkTex *t, uint32_t x, uint32_t y, uint32_t w, uint32_t 
         void *map = NULL;
         if (g_rb) { vkDestroyBuffer(g_dev, g_rb, NULL); vkFreeMemory(g_dev, g_rb_mem, NULL); g_rb = VK_NULL_HANDLE; }
         g_rb_size = 0;
-        if (!buffer_new(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_rb, &g_rb_mem, &map)) return 0;
+        if (!buffer_new_ex(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, &g_rb, &g_rb_mem, &map)) return 0;
         g_rb_map = (uint8_t *)map; g_rb_size = need;
     }
     enc_end();
@@ -1667,8 +1730,11 @@ static void vk_uniform_f(int id, const float *v, int n)
     d = &nv2a_uniform_desc[id];
     if (n > d->count) n = d->count;
     if (id == NV2A_U_C) {
-        memcpy(g_consts, v, (size_t)n * 16);
-        g_consts_dirty = 1;
+        size_t bytes = (size_t)n * 16;
+        if (memcmp(g_consts, v, bytes) != 0) {
+            memcpy(g_consts, v, bytes);
+            g_consts_dirty = 1;
+        }
         return;
     }
     if (!g_uok[id]) return;
@@ -1694,11 +1760,17 @@ static void vk_uniform_f(int id, const float *v, int n)
  * told, so writing each into the one table keeps it whole. */
 static int vk_uniform_f_part(int id, int first, const float *v, int n)
 {
+    uint8_t *dst;
+    size_t bytes;
     if (id != NV2A_U_C || !v || first < 0 || n <= 0) return 0;
     if (first >= NV2A_VSH_NUM_CONSTS) return 1;
     if (first + n > NV2A_VSH_NUM_CONSTS) n = NV2A_VSH_NUM_CONSTS - first;
-    memcpy((uint8_t *)g_consts + (size_t)first * 16, v, (size_t)n * 16);
-    g_consts_dirty = 1;
+    dst = (uint8_t *)g_consts + (size_t)first * 16;
+    bytes = (size_t)n * 16;
+    if (memcmp(dst, v, bytes) != 0) {
+        memcpy(dst, v, bytes);
+        g_consts_dirty = 1;
+    }
     return 1;
 }
 
@@ -2469,6 +2541,34 @@ static VkDescriptorSet textures_set(const uint32_t t[4])
     return set;
 }
 
+static int bind_textures(VkPipelineLayout pl, uint32_t set_idx, const uint32_t t[4])
+{
+    if (g_has_push_desc) {
+        VkDescriptorImageInfo ii[4];
+        VkWriteDescriptorSet wr;
+        int u;
+        for (u = 0; u < 4; u++) {
+            NvkTex *x = &g_tex[(t[u] ? t[u] : g_black) - 1];
+            ii[u].sampler = x->smp;
+            ii[u].imageView = x->view;
+            ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        memset(&wr, 0, sizeof wr);
+        wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr.descriptorCount = 4;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = ii;
+        p_CmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, set_idx, 1, &wr);
+        return 1;
+    }
+    {
+        VkDescriptorSet ts = textures_set(t);
+        if (!ts) return 0;
+        vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, set_idx, 1, &ts, 0, NULL);
+        return 1;
+    }
+}
+
 /* Everything the open pass needs for a draw that it does not have yet. */
 static int encode_state(uint32_t cls, VkPrimitiveTopology topo)
 {
@@ -2587,10 +2687,7 @@ static int encode_state(uint32_t cls, VkPrimitiveTopology topo)
         if (!tex_ok(t[u]) || t[u] == rt->color) t[u] = 0;
     }
     if (!E.valid || memcmp(E.tex, t, sizeof t)) {
-        VkDescriptorSet ts = textures_set(t);
-        if (!ts) return 0;
-        vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl, NV2A_VK_SET_TEXTURES, 1,
-                                &ts, 0, NULL);
+        if (!bind_textures(g_pl, NV2A_VK_SET_TEXTURES, t)) return 0;
         memcpy(E.tex, t, sizeof t);
     }
     E.valid = 1;
@@ -2637,6 +2734,7 @@ static void draw_do(int prim, uint32_t count)
         ix[count] = 0;
         if (!encode_state(1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)) return;
         vkCmdBindIndexBuffer(g_cb, g_frame[g_slot].chunk[chunk].buf, off, VK_INDEX_TYPE_UINT32);
+        E.ibuf = VK_NULL_HANDLE;
         vkCmdDrawIndexed(g_cb, count + 1, 1, 0, 0, g_vbase);
         g_n_draws++; g_draws_since_submit++;
         return;
@@ -2645,6 +2743,7 @@ static void draw_do(int prim, uint32_t count)
         if (count < 3 || !fan_indices(count)) return;
         if (!encode_state(0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) return;
         vkCmdBindIndexBuffer(g_cb, g_fan, 0, VK_INDEX_TYPE_UINT32);
+        E.ibuf = VK_NULL_HANDLE;
         vkCmdDrawIndexed(g_cb, (count - 2) * 3, 1, 0, 0, g_vbase);
         g_n_draws++; g_draws_since_submit++;
         return;
@@ -2683,9 +2782,15 @@ static void vk_draw_indexed(int prim, uint32_t count, int idx32)
     }
     if (!enc_begin()) return;
     if (!encode_state(cls, topo)) return;
-    vkCmdBindIndexBuffer(g_cb, b->isrc < NVK_ARENA_CHUNKS ? g_frame[g_slot].chunk[b->isrc].buf
-                                                         : g_kept[b->isrc - NVK_ARENA_CHUNKS].buf,
-                         b->ioff, idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    {
+        VkBuffer ib = b->isrc < NVK_ARENA_CHUNKS ? g_frame[g_slot].chunk[b->isrc].buf
+                                                 : g_kept[b->isrc - NVK_ARENA_CHUNKS].buf;
+        VkIndexType it = idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+        if (E.ibuf != ib || E.ioff != b->ioff || E.itype != it) {
+            vkCmdBindIndexBuffer(g_cb, ib, b->ioff, it);
+            E.ibuf = ib; E.ioff = b->ioff; E.itype = it;
+        }
+    }
     vkCmdDrawIndexed(g_cb, count, 1, 0, 0, g_vbase);
     g_n_draws++; g_draws_since_submit++;
 }
@@ -2714,10 +2819,11 @@ static void vk_clear(unsigned mask, const float rgba[4], float depth,
     }
     full = (x0 == 0 && y0 == 0 && x1 == rt->pw && y1 == rt->ph);
 
-    /* At the start of a pass a whole-target clear is the pass's load
-     * operation: a tiler does it as the tiles are set up, for nothing, and
-     * does not have to load what was there. */
-    if (full && !g_in_pass) {
+    /* At the start of a pass (or when clearing every attachment of the target),
+     * use the pass's load operation: a mobile tiler does it as the tiles are
+     * set up, resets LRZ/Hi-Z, and avoids loading stale tile memory. */
+    if (full && (!g_in_pass || mask == 7u)) {
+        if (g_in_pass) enc_end();
         if (mask & 1) memcpy(g_pending_clear.rgba, rgba, sizeof g_pending_clear.rgba);
         if (mask & 2) g_pending_clear.depth = depth;
         if (mask & 4) g_pending_clear.stencil = stencil;
@@ -2868,8 +2974,8 @@ static int swapchain_ensure(void)
     VkBool32 ok = VK_FALSE;
     uint32_t nf = 64, nm = 16, i, pick = 0;
     const char *vs = getenv("RECOMP_VK_VSYNC"), *pr = getenv("RECOMP_VK_PREROTATE");
-    const char *pm = getenv("PUNISHER_VK_PRESENT");      /* mailbox (default) or fifo */
-    int want_fifo = (vs && vs[0] == '1') || (pm && !strcmp(pm, "fifo"));
+    const char *pm = getenv("PUNISHER_VK_PRESENT");      /* fifo (default) or mailbox */
+    int want_fifo = !((vs && vs[0] == '0') || (pm && !strcmp(pm, "mailbox")));
 
     if (!win) return 0;
     if (W.sc && W.win == (void *)win && !W.stale) return 1;
@@ -3017,7 +3123,9 @@ static void window_draw(NvkRT *rt)
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     ca.imageView = W.view[idx];
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.loadOp = (nw >= (double)W.ext.width - 0.5 && nh >= (double)W.ext.height - 0.5)
+              ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     ca.clearValue.color.float32[3] = 1.0f;
     ri.renderArea.extent = W.ext; ri.layerCount = 1;
     ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca;
@@ -3028,11 +3136,9 @@ static void window_draw(NvkRT *rt)
     vkCmdSetViewport(g_cb, 0, 1, &vp);
     vkCmdSetScissor(g_cb, 0, 1, &sc);
     t[0] = rt->color; t[1] = t[2] = t[3] = 0;
-    ts = textures_set(t);
-    if (ts) {
+    if (bind_textures(g_pl_blit, 0, t)) {
         rot[0] = ROT[W.rot][0]; rot[1] = ROT[W.rot][1]; rot[2] = rot[3] = 0.0f;
         vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, W.blit);
-        vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_blit, 0, 1, &ts, 0, NULL);
         vkCmdPushConstants(g_cb, g_pl_blit, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof rot, rot);
         vkCmdDraw(g_cb, 3, 1, 0, 0);
     }
@@ -3182,9 +3288,16 @@ static int device_init(void)
     if (!ext) return 0;
     vkEnumerateInstanceExtensionProperties(NULL, &n, ext);
     {
-        static const char *const surf[] = { "VK_KHR_surface", "VK_KHR_android_surface" };
+        static const char *const surf[] = {
+            "VK_KHR_surface",
+#if defined(__ANDROID__)
+            "VK_KHR_android_surface",
+#elif defined(_WIN32)
+            "VK_KHR_win32_surface",
+#endif
+        };
         uint32_t k, j;
-        for (k = 0; k < 2; k++) {
+        for (k = 0; k < (uint32_t)(sizeof surf / sizeof surf[0]); k++) {
             for (j = 0; j < ni; j++) if (!strcmp(iext[j], surf[k])) break;
             if (j == ni && has_ext(ext, n, surf[k])) iext[ni++] = surf[k];
         }
@@ -3197,19 +3310,31 @@ static int device_init(void)
 
     n = 8;
     if (vkEnumeratePhysicalDevices(g_inst, &n, devs) < 0 || !n) { LOG("no device\n"); return 0; }
+    /* Prefer discrete GPUs on desktop (e.g. Windows laptops with iGPU + dGPU),
+     * falling back to the first Vulkan 1.3 graphics device. */
     for (i = 0; i < n; i++) {
         VkPhysicalDeviceProperties pp;
         uint32_t nq = 16, q;
+        int better;
         vkGetPhysicalDeviceProperties(devs[i], &pp);
         if (pp.apiVersion < VK_API_VERSION_1_3) continue;
         vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, qf);
         for (q = 0; q < nq; q++) if (qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
         if (q == nq) continue;
-        g_phys = devs[i]; g_qfam = q; g_props = pp;
-        g_ts_period_ms = qf[q].timestampValidBits ? (double)pp.limits.timestampPeriod / 1e6 : 0.0;
-        break;
+        better = !g_phys
+              || (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                  && g_props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        if (better) {
+            g_phys = devs[i]; g_qfam = q; g_props = pp;
+            g_ts_period_ms = qf[q].timestampValidBits ? (double)pp.limits.timestampPeriod / 1e6 : 0.0;
+        }
     }
     if (!g_phys) { LOG("no Vulkan 1.3 device\n"); return 0; }
+    g_is_mali    = (g_props.vendorID == 0x13B5u);
+    g_is_adreno  = (g_props.vendorID == 0x5143u);
+    g_is_desktop = (g_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                    || g_props.vendorID == 0x10DEu || g_props.vendorID == 0x1002u
+                    || g_props.vendorID == 0x8086u);
     vkGetPhysicalDeviceMemoryProperties(g_phys, &g_memp);
 
     have.pNext = &have12; have12.pNext = &have13;
@@ -3239,6 +3364,17 @@ static int device_init(void)
     vkEnumerateDeviceExtensionProperties(g_phys, NULL, &n, ext);
     if (has_ext(ext, n, "VK_KHR_swapchain")) dext[nd++] = "VK_KHR_swapchain";
     else LOG("no VK_KHR_swapchain: frames will not reach a window\n");
+    {
+        /* Push descriptors eliminate per-frame texture descriptor pool churn
+         * on Windows desktop GPUs and Qualcomm Adreno; disabled by default on
+         * Arm Mali where older drivers emulate them slowly (RECOMP_VK_PUSH_DESC=0/1). */
+        const char *pd = getenv("RECOMP_VK_PUSH_DESC");
+        int want_pd = pd ? (*pd != '0') : !g_is_mali;
+        if (want_pd && has_ext(ext, n, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+            dext[nd++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+            g_has_push_desc = 1;
+        }
+    }
     free(ext);
 
     qci.queueFamilyIndex = g_qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
@@ -3251,6 +3387,13 @@ static int device_init(void)
     GETP(BeginRendering); GETP(EndRendering); GETP(SetCullMode); GETP(SetFrontFace);
     GETP(SetPrimitiveTopology); GETP(SetDepthTestEnable); GETP(SetDepthWriteEnable);
     GETP(SetDepthCompareOp); GETP(SetStencilTestEnable); GETP(SetStencilOp);
+    if (g_has_push_desc) {
+        p_CmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
+        if (!p_CmdPushDescriptorSetKHR) g_has_push_desc = 0;
+    }
+    LOG("profile: %s (vendor 0x%04X, push_desc=%s, submit_every=%u)\n",
+        g_is_adreno ? "Android/Adreno" : g_is_mali ? "Android/Mali" : g_is_desktop ? "Desktop" : "Generic",
+        g_props.vendorID, g_has_push_desc ? "on" : "off", g_submit_every);
 
     /* Depth: 32-bit float with stencil, which reversed depth wants; 24-bit
      * with stencil where the device has only that. */
@@ -3297,6 +3440,7 @@ static int objects_init(void)
     for (i = 0; i < 4; i++) { tb[i].binding = (uint32_t)i; tb[i].descriptorCount = 1;
                               tb[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                               tb[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT; }
+    li.flags = g_has_push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
     li.bindingCount = 4; li.pBindings = tb;
     if (vkCreateDescriptorSetLayout(g_dev, &li, NULL, &g_dsl_tex) != VK_SUCCESS) return 0;
 
@@ -3651,21 +3795,13 @@ static void *q_main(void *arg)
         uint64_t pub = atomic_load_explicit(&g_q_pub, memory_order_acquire);
         if (rp == pub) {
             int spins;
-            /* Nothing to do. The walker is the slower of the two, so this is
-             * half of this thread's time: spent turning in place it heats the
-             * device until the walker's core is slowed. A moment of that,
-             * then short naps -- the walker is a batch or two further on
-             * after each, and pays nothing to wake this up -- and after a few
-             * milliseconds of those a proper sleep. */
-            for (spins = 0; spins < 300 && rp == pub; spins++) {
-                if (spins < 200) {
+            /* Nothing to do. Yield briefly to catch an imminent batch without
+             * syscall overhead, then sleep on the condvar (woken immediately
+             * by q_flush) so the CPU can downclock and stay cool on mobile. */
+            for (spins = 0; spins < 64 && rp == pub; spins++) {
 #if defined(__aarch64__)
-                    __asm__ __volatile__("yield");
+                __asm__ __volatile__("yield");
 #endif
-                } else {
-                    struct timespec nap = { 0, 40 * 1000 };
-                    nanosleep(&nap, NULL);
-                }
                 pub = atomic_load_explicit(&g_q_pub, memory_order_acquire);
             }
             if (rp == pub) {
@@ -3674,7 +3810,7 @@ static void *q_main(void *arg)
                 atomic_store_explicit(&g_q_asleep, 1, memory_order_seq_cst);
                 if (atomic_load_explicit(&g_q_pub, memory_order_seq_cst) == rp) {
                     clock_gettime(CLOCK_REALTIME, &ts);
-                    ts.tv_nsec += 2 * 1000 * 1000;
+                    ts.tv_nsec += 5 * 1000 * 1000;
                     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
                     pthread_cond_timedwait(&g_q_cv, &g_q_mu, &ts);
                 }
@@ -3743,9 +3879,15 @@ static void q1(uint32_t op, uint32_t x) { uint32_t *a = (uint32_t *)q_put(op, 4)
 static void q2(uint32_t op, uint32_t x, uint32_t y)
 { uint32_t *a = (uint32_t *)q_put(op, 8); a[0] = x; a[1] = y; q_send(); }
 
+static uint32_t g_mt_tex[4];
+static int      g_mt_tex_set[4];
+static uint32_t g_mt_prog;
+static Nv2aRenderState g_mt_rs;
+static int      g_mt_rs_set;
+
 static uint32_t mt_target_new(uint32_t pw, uint32_t ph)
 { QSync y; memset(&y, 0, sizeof y); y.what = S_TARGET_NEW; y.a = pw; y.b = ph; return q_sync(&y); }
-static void mt_target_free(uint32_t h) { q1(Q_TARGET_FREE, h); }
+static void mt_target_free(uint32_t h) { memset(g_mt_tex_set, 0, sizeof g_mt_tex_set); q1(Q_TARGET_FREE, h); }
 static void mt_target_bind(uint32_t h) { q1(Q_TARGET_BIND, h); q_flush(); }
 static uint32_t mt_target_snapshot(uint32_t h)
 { QSync y; memset(&y, 0, sizeof y); y.what = S_SNAPSHOT; y.a = h; return q_sync(&y); }
@@ -3763,7 +3905,13 @@ static uint32_t mt_tex_new_dxt(uint32_t w, uint32_t h, int dxt, const void *bloc
     y.what = S_TEX_NEW_DXT; y.a = w; y.b = h; y.i = dxt; y.p = blocks; y.q = s;
     return q_sync(&y);
 }
-static void mt_tex_free(uint32_t h) { q1(Q_TEX_FREE, h); }
+
+static void mt_tex_free(uint32_t h)
+{
+    int u;
+    for (u = 0; u < 4; u++) if (g_mt_tex[u] == h) g_mt_tex_set[u] = 0;
+    q1(Q_TEX_FREE, h);
+}
 static int mt_tex_read(uint32_t h, uint32_t w, uint32_t ht, void *bgra)
 {
     QSync y; memset(&y, 0, sizeof y);
@@ -3772,8 +3920,17 @@ static int mt_tex_read(uint32_t h, uint32_t w, uint32_t ht, void *bgra)
 }
 static uint32_t mt_prog_new(const char *v, const char *f, const char *what)
 { QSync y; memset(&y, 0, sizeof y); y.what = S_PROG_NEW; y.p = v; y.q = f; y.r = what; return q_sync(&y); }
-static void mt_prog_free(uint32_t h) { q1(Q_PROG_FREE, h); }
-static void mt_prog_use(uint32_t h) { q1(Q_PROG_USE, h); }
+static void mt_prog_free(uint32_t h)
+{
+    if (g_mt_prog == h) g_mt_prog = 0;
+    q1(Q_PROG_FREE, h);
+}
+static void mt_prog_use(uint32_t h)
+{
+    if (h == g_mt_prog) return;
+    g_mt_prog = h;
+    q1(Q_PROG_USE, h);
+}
 static void mt_uniform_f(int id, const float *v, int n)
 {
     const Nv2aUniformDesc *d;
@@ -3821,10 +3978,25 @@ static void mt_uniform_i(int id, int v)
     }
     q2(Q_UNIFORM_I, (uint32_t)id, (uint32_t)v);
 }
-static void mt_texture(int unit, uint32_t tex) { q2(Q_TEXTURE, (uint32_t)unit, tex); }
+static void mt_texture(int unit, uint32_t tex)
+{
+    if (unit >= 0 && unit < 4) {
+        if (g_mt_tex_set[unit] && g_mt_tex[unit] == tex) return;
+        g_mt_tex_set[unit] = 1; g_mt_tex[unit] = tex;
+    }
+    q2(Q_TEXTURE, (uint32_t)unit, tex);
+}
 static void mt_state(const Nv2aRenderState *rs)
-{ memcpy(q_put(Q_STATE, sizeof *rs), rs, sizeof *rs); q_send(); }
-static void mt_state_invalidate(void) { (void)q_put(Q_STATE_INV, 0); q_send(); }
+{
+    if (g_mt_rs_set && memcmp(&g_mt_rs, rs, sizeof g_mt_rs) == 0) return;
+    g_mt_rs = *rs; g_mt_rs_set = 1;
+    memcpy(q_put(Q_STATE, sizeof *rs), rs, sizeof *rs); q_send();
+}
+static void mt_state_invalidate(void)
+{
+    g_mt_rs_set = 0;
+    (void)q_put(Q_STATE_INV, 0); q_send();
+}
 static void mt_vertices(const float *v, uint32_t nverts, uint32_t stride_floats, const int attr_at[16],
                         uint32_t const_mask, const float const_attr[16][4])
 {

@@ -266,7 +266,7 @@ static void *kick_watchdog(void *arg)
         volatile uint32_t *put_reg, *latch_reg;
         int waited;
 
-        usleep(1000);
+        usleep(4000);
         dev = *(volatile uint32_t *)(mem + PUNISHER_D3D_DEVICE_PTR);
         if (!dev)
             continue;
@@ -293,7 +293,7 @@ static void *kick_watchdog(void *arg)
          * a long load; the line costs nothing in the second case. */
         if (wp == seen_wp && put == seen_put && get == seen_get &&
             cnt == seen_cnt && sem == seen_sem) {
-            if (++quiet == 3000 && reports++ < 6)
+            if (++quiet == 750 && reports++ < 6)
             {
                 /* Whether the title sits in D3D's fence wait (recomp_manual.c):
                  * "not in BlockOnTime" with an idle, consistent pushbuffer
@@ -323,7 +323,7 @@ static void *kick_watchdog(void *arg)
          * patched in where the executor had already been. Wake it after a
          * while of idling (the title pushes a frame every 16 ms when alive). */
         if (get == put && (wp & 0x0FFFFFFFu) == put && sem == cnt - 2 && waited) {
-            if (++idle == 50) {
+            if (++idle == 13) {
                 xbox_KeSetGuestEvent(dev + PUNISHER_D3D_BUSY_EVENT);
                 if (wakes++ < 8)
                     fprintf(stderr, "[KICK] watchdog: GPU idle, busy event woken\n");
@@ -339,7 +339,7 @@ static void *kick_watchdog(void *arg)
          * counter only after it has moved its write pointer. */
         if (get == put && (wp & 0x0FFFFFFFu) == put &&
             (sem != cnt - 2 || ((latch ^ (sem << 2)) & 0x7Cu))) {
-            if (++lost >= 20) {
+            if (++lost >= 5) {
                 *(volatile uint32_t *)(mem + sem_va) = cnt - 2;
                 *latch_reg = (latch & ~0x7Cu) | (((cnt - 2) << 2) & 0x7Cu);
                 if (fixes++ < 16)
@@ -363,7 +363,7 @@ static void *kick_watchdog(void *arg)
             stable = 0;
             continue;
         }
-        if (++stable < 4)
+        if (++stable < 2)
             continue;
         stable = 0;
         /* Only if PUT is still what the checks above saw. A plain store here
@@ -604,7 +604,7 @@ int main(int argc, char **argv)
     /* The SDL presenter must not fall back to OpenGL. */
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "metal");
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(_WIN32)
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "vulkan");
 #endif
     /* The title writes pushbuffers; walk them. The DMA walk, not the segment
@@ -651,7 +651,7 @@ int main(int argc, char **argv)
         const char *r = getenv("PUNISHER_RES");
         long lines, scale;
         char buf[8];
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
         if (!r) r = "1080p";
 #else
         if (!r) r = "720p";
@@ -670,9 +670,9 @@ int main(int argc, char **argv)
         printf("[VIDEO] internal resolution %ldx%ld (PUNISHER_RES=%s)\n",
                640 * scale, 480 * scale, r);
     }
-#if defined(__APPLE__) || defined(__ANDROID__)
+#if defined(__APPLE__) || defined(__ANDROID__) || defined(_WIN32)
     /* The GPU front-end (src/nv2a_gl) draws with Metal (Mac) or Vulkan
-     * (Android) into our window.
+     * (Android / Windows) into our window.
      * RECOMP_GL=0 falls back to the toolkit's CPU rasteriser + SDL window. */
     {
         const char *gl = getenv("RECOMP_GL");

@@ -6158,7 +6158,7 @@ static void do_draw_body(void)
 
     if (g_rd_on < 0) {
         const char *v = getenv("RECOMP_GL_REPEAT_DRAWS");
-        g_rd_on = v ? (*v != '0') : (G->lang == NV2A_LANG_VK);
+        g_rd_on = v ? (*v != '0') : (G->lang == NV2A_LANG_VK || G->lang == NV2A_LANG_MSL);
         if (g_rd_on) fprintf(stderr, "  [GL] repeated draws: skipping the unchanged state "
                              "(RECOMP_GL_REPEAT_DRAWS=0: off)\n");
     }
@@ -6756,40 +6756,44 @@ static void do_draw_body(void)
      * the two viewports.
      */
     { static uint32_t seenz[24]; static int nseenz;
-      uint32_t kz = fnv(&S.u.z_clip[0], sizeof S.u.z_clip)
-                  ^ (uint32_t)(S.u.vp_scale[2] * 7.0f)
-                  ^ ((uint32_t)(S.u.vp_off[2] * 13.0f) * 2654435761u);
-      int iz, freshz = 1;
-      for (iz = 0; iz < nseenz; iz++) if (seenz[iz] == kz) { freshz = 0; break; }
-      if (freshz && nseenz < 24) {
-          seenz[nseenz++] = kz;
-          fprintf(stderr, "  [DEPTH] #%d: clip %.1f..%.1f, viewport z scale "
-                  "%.1f offset %.1f -> %s  (test %d func 0x%X write %d)\n",
-                  nseenz, S.u.z_clip[0], S.u.z_clip[1],
-                  S.u.vp_scale[2], S.u.vp_off[2],
-                  S.u.z_clip[1] > S.u.z_clip[0] ? "uses CLIP_MIN/MAX"
-                                                : "falls back to the viewport",
-                  S.depth_test, S.depth_func, S.depth_mask);
-          fflush(stderr);
+      if (nseenz < 24) {
+          uint32_t kz = fnv(&S.u.z_clip[0], sizeof S.u.z_clip)
+                      ^ (uint32_t)(S.u.vp_scale[2] * 7.0f)
+                      ^ ((uint32_t)(S.u.vp_off[2] * 13.0f) * 2654435761u);
+          int iz, freshz = 1;
+          for (iz = 0; iz < nseenz; iz++) if (seenz[iz] == kz) { freshz = 0; break; }
+          if (freshz) {
+              seenz[nseenz++] = kz;
+              fprintf(stderr, "  [DEPTH] #%d: clip %.1f..%.1f, viewport z scale "
+                      "%.1f offset %.1f -> %s  (test %d func 0x%X write %d)\n",
+                      nseenz, S.u.z_clip[0], S.u.z_clip[1],
+                      S.u.vp_scale[2], S.u.vp_off[2],
+                      S.u.z_clip[1] > S.u.z_clip[0] ? "uses CLIP_MIN/MAX"
+                                                    : "falls back to the viewport",
+                      S.depth_test, S.depth_func, S.depth_mask);
+              fflush(stderr);
+          }
       } }
     { static uint32_t seen[16]; static int nseen;
-      uint32_t k = fnv(&S.u.vp_scale[0], sizeof S.u.vp_scale)
-                 ^ (fnv(&S.u.vp_off[0], sizeof S.u.vp_off) * 16777619u)
-                 ^ (uint32_t)(S.xf_mode * 2654435761u);
-      int i, fresh = 1;
-      for (i = 0; i < nseen; i++) if (seen[i] == k) { fresh = 0; break; }
-      if (fresh && nseen < 16) {
-          seen[nseen++] = k;
-          fprintf(stderr,
-              "  [GL] viewport #%d: scale (%.1f %.1f %.1f) offset (%.1f %.1f %.1f)"
-              "  %s  surface 0x%08X %ux%u  %s\n",
-              nseen, S.u.vp_scale[0], S.u.vp_scale[1], S.u.vp_scale[2],
-              S.u.vp_off[0], S.u.vp_off[1], S.u.vp_off[2],
-              S.xf_mode == NV2A_XF_MODE_FIXED ? "fixed-function" : "program",
-              S.color_offset, g_fbo_w, g_fbo_h,
-              S.u.vp_scale[1] < 0.0f ? "y flips (normal)"
-                                     : "Y DOES NOT FLIP <-- mirrored output");
-          fflush(stderr);
+      if (nseen < 16) {
+          uint32_t k = fnv(&S.u.vp_scale[0], sizeof S.u.vp_scale)
+                     ^ (fnv(&S.u.vp_off[0], sizeof S.u.vp_off) * 16777619u)
+                     ^ (uint32_t)(S.xf_mode * 2654435761u);
+          int i, fresh = 1;
+          for (i = 0; i < nseen; i++) if (seen[i] == k) { fresh = 0; break; }
+          if (fresh) {
+              seen[nseen++] = k;
+              fprintf(stderr,
+                  "  [GL] viewport #%d: scale (%.1f %.1f %.1f) offset (%.1f %.1f %.1f)"
+                  "  %s  surface 0x%08X %ux%u  %s\n",
+                  nseen, S.u.vp_scale[0], S.u.vp_scale[1], S.u.vp_scale[2],
+                  S.u.vp_off[0], S.u.vp_off[1], S.u.vp_off[2],
+                  S.xf_mode == NV2A_XF_MODE_FIXED ? "fixed-function" : "program",
+                  S.color_offset, g_fbo_w, g_fbo_h,
+                  S.u.vp_scale[1] < 0.0f ? "y flips (normal)"
+                                         : "Y DOES NOT FLIP <-- mirrored output");
+              fflush(stderr);
+          }
       } }
     /*
      * Which space the program left its position in.
@@ -7747,7 +7751,10 @@ static void do_draw_body(void)
      * Split by mover vs world, because that is the split that matters, and
      * printed every five seconds so a playthrough produces it without any
      * switches. */
-    { static struct { uint32_t surf; unsigned long mover, world; } cls[8];
+    { static int diag_on = -1;
+      if (diag_on < 0) { const char *v = getenv("RECOMP_GL_DIAG"); diag_on = (v && *v && *v != '0') ? 1 : 0; }
+      if (diag_on) {
+      static struct { uint32_t surf; unsigned long mover, world; } cls[8];
       static int ncls; static double last_cls;
       int mover = (slot >= 0 && g_pcache[slot].uses_a0
                    && S.xf_mode != NV2A_XF_MODE_FIXED);
@@ -7762,28 +7769,17 @@ static void do_draw_body(void)
               fprintf(stderr, "  [SURFACE] %08X: %lu mover draws, %lu world "
                       "draws\n", cls[ci].surf, cls[ci].mover, cls[ci].world);
           fflush(stderr);
-      } }
+      } } }
 
-    /* Where the movers are being PUT, once every few seconds, always on.
-     *
-     * The player's reading of the tutorial is that the characters are in the
-     * wrong place rather than missing, and that is a different bug from
-     * everything tested so far -- every check to date has verified that the
-     * machinery is correct, never that the answer it produces is sensible.
-     * The object matrix's fourth column is the world position, so printing it
-     * for a few movers says immediately whether they are standing next to the
-     * camera or a kilometre underground.
-     *
-     * Always on and rate-limited rather than behind a switch, because the
-     * scripted input reaches the tutorial perhaps one run in four while he
-     * reaches it every time. Instrumentation he can produce by playing is
-     * worth more than instrumentation only I can trigger. */
+    /* Where the movers are being PUT, once every few seconds (RECOMP_GL_DIAG=1). */
     if (slot >= 0 && g_pcache[slot].uses_a0 && out_n >= 3
         && S.xf_mode != NV2A_XF_MODE_FIXED) {
+        static int diag_mover = -1;
+        if (diag_mover < 0) { const char *v = getenv("RECOMP_GL_DIAG"); diag_mover = (v && *v && *v != '0') ? 1 : 0; }
         static double last_pos; static int per_burst;
         double now_pos = g_frame_clock;
-        if (now_pos - last_pos > 5.0) { last_pos = now_pos; per_burst = 0; }
-        if (per_burst < 4 && now_pos - last_pos < 0.25) {
+        if (diag_mover && now_pos - last_pos > 5.0) { last_pos = now_pos; per_burst = 0; }
+        if (diag_mover && per_burst < 4 && now_pos - last_pos < 0.25) {
             Nv2aVshProgram vp2;
             uint32_t ps2 = S.prog_start < NV2A_VSH_MAX_INSNS ? S.prog_start : 0;
             int len2 = nv2a_vsh_decode(S.prog + ps2 * 4,
@@ -7945,7 +7941,10 @@ static void do_draw_body(void)
     if (slot >= 0 && g_pcache[slot].uses_a0 && n >= 150
         && S.xf_mode != NV2A_XF_MODE_FIXED) g_frame_chars++;
 
-    { static double last_pipe; static unsigned long fixed_n, prog_n;
+    { static int diag_pipe = -1;
+      if (diag_pipe < 0) { const char *v = getenv("RECOMP_GL_DIAG"); diag_pipe = (v && *v && *v != '0') ? 1 : 0; }
+      if (diag_pipe) {
+      static double last_pipe; static unsigned long fixed_n, prog_n;
       static unsigned long fixed_big, prog_big;
       double now_pipe = g_frame_clock;
       if (S.xf_mode == NV2A_XF_MODE_FIXED) {
@@ -7959,7 +7958,7 @@ static void do_draw_body(void)
                   " verts) | programmable %lu draws (%lu of them 150+ verts)\n",
                   fixed_n, fixed_big, prog_n, prog_big);
           fflush(stderr);
-      } }
+      } } }
 
     { int is_mover = (slot >= 0 && g_pcache[slot].uses_a0
                       && S.xf_mode != NV2A_XF_MODE_FIXED);
@@ -11234,7 +11233,7 @@ static void present(int is_frame)
             const char *a = getenv("RECOMP_GL_DUMP_AFTER");
             const char *e = getenv("RECOMP_GL_DUMP_EVERY");
             const char *t = getenv("RECOMP_GL_DUMP_3D");
-            every = v ? atoi(v) : 1;
+            every = v ? atoi(v) : 0;
             if (every < 0) every = 0;
             pfx = getenv("RECOMP_GL_DUMP_FB");
             dump_after = a ? (uint32_t)strtoul(a, 0, 0) : 0;
@@ -12902,7 +12901,9 @@ direct:
                 }
                 if (pick >= 0) g_present_slot = pick;
             } }
-          if (getenv("RECOMP_GL_PRESENT_LOG")) {
+          { static int present_log = -1;
+            if (present_log < 0) present_log = getenv("RECOMP_GL_PRESENT_LOG") ? 1 : 0;
+            if (present_log) {
               extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
               volatile uint32_t *crtc = xbox_Nv2aRegPtr(0x600800);
               static unsigned nstall;
@@ -12914,7 +12915,7 @@ direct:
                           g_present_slot >= 0 ? g_surf[g_present_slot].w : 0,
                           g_present_slot >= 0 ? g_surf[g_present_slot].h : 0,
                           crtc ? *crtc : 0, S.since_present);
-          }
+            } }
           g_last_flip_draws = S.draws; }
         if (S.since_present) { fliplog("flip_stall"); present(1); }
         else {

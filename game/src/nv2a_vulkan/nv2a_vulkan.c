@@ -185,6 +185,7 @@ static void (*p_SetDepthCompareOp)(VkCommandBuffer, VkCompareOp);
 static void (*p_SetStencilTestEnable)(VkCommandBuffer, VkBool32);
 static void (*p_SetStencilOp)(VkCommandBuffer, VkStencilFaceFlags, VkStencilOp, VkStencilOp,
                               VkStencilOp, VkCompareOp);
+static void (*p_SetDepthBiasEnable)(VkCommandBuffer, VkBool32);
 
 /* ---- memory ------------------------------------------------------------------
  *
@@ -474,6 +475,7 @@ static struct {
     int      cull, wind, topo;
     int      dt, dw, dfunc, st;
     uint32_t sfunc, sops, srmask, swmask, sref;
+    int      bias_en;
     float    bias_u, bias_f;
     VkRect2D sc;
     VkDescriptorSet set0;
@@ -769,17 +771,18 @@ static void tex_layout(NvkTex *t, VkImageLayout to)
 static int rt_ok(uint32_t h) { return h && h <= NVK_MAX_RT && g_rt[h - 1].used; }
 static int tex_ok(uint32_t h) { return h && h <= NVK_MAX_TEX && g_tex[h - 1].used; }
 
-/* End the open pass. The target's picture goes back to being something a
- * shader can sample: every texture is in that layout whenever it is not the
- * one being drawn into, so no draw ever has to stop for a barrier. */
+/* End the open pass. Leave the target's colour image in
+ * COLOR_ATTACHMENT_OPTIMAL so consecutive passes on it keep GPU framebuffer
+ * compression (UBWC/AFBC/DCC) intact; ensure_bound_textures_readable() and
+ * window_draw() transition it to SHADER_READ_ONLY_OPTIMAL only when sampled. */
 static void enc_end(void)
 {
     if (g_in_pass) {
         p_EndRendering(g_cb);
         g_in_pass = 0;
-        if (rt_ok(g_cur_rt)) tex_layout(&g_tex[g_rt[g_cur_rt - 1].color - 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     E.valid = 0;
+    E.ibuf = VK_NULL_HANDLE;
 }
 
 /* The swapchain image a flip has drawn into, waiting for the frame's submit. */
@@ -1879,6 +1882,7 @@ static VkPipeline make_pso(VkShaderModule vs, VkShaderModule fs, uint32_t recipe
 {
     static const VkDynamicState dyn[] = {
         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
         VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
         VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
@@ -2419,12 +2423,16 @@ static int upload_uniforms(void)
     int dc, dvu, dat, dfu, chunk = 0;
     uint8_t *dst;
 
+    uint32_t vu_lo = g_vu_lo, vu_hi = g_vu_hi, fu_lo = g_fu_lo, fu_hi = g_fu_hi;
+    int full_copy;
+
     dc  = g_uchunk < 0 || g_consts_dirty;
-    if (g_vu_hi > g_vu_size) g_vu_hi = g_vu_size;
-    if (g_fu_hi > g_fu_size) g_fu_hi = g_fu_size;
-    dvu = g_uchunk < 0 || (g_vu_lo < g_vu_hi && memcmp(g_vu + g_vu_lo, g_vu_sent + g_vu_lo, g_vu_hi - g_vu_lo) != 0);
+    if (vu_hi > g_vu_size) vu_hi = g_vu_size;
+    if (fu_hi > g_fu_size) fu_hi = g_fu_size;
+    dvu = g_uchunk < 0 || (vu_lo < vu_hi && memcmp(g_vu + vu_lo, g_vu_sent + vu_lo, vu_hi - vu_lo) != 0);
     dat = g_uchunk < 0 || memcmp(&g_attr, &g_attr_sent, sizeof g_attr) != 0;
-    dfu = g_uchunk < 0 || (g_fu_lo < g_fu_hi && memcmp(g_fu + g_fu_lo, g_fu_sent + g_fu_lo, g_fu_hi - g_fu_lo) != 0);
+    dfu = g_uchunk < 0 || (fu_lo < fu_hi && memcmp(g_fu + fu_lo, g_fu_sent + fu_lo, fu_hi - fu_lo) != 0);
+    full_copy = g_uchunk < 0;
     g_vu_lo = g_fu_lo = 0xFFFFFFFFu; g_vu_hi = g_fu_hi = 0;
     need = (dc ? cc : 0) + (dvu ? cvu : 0) + (dat ? cat : 0) + (dfu ? cfu : 0);
     /* How alike consecutive draws are, for the 600-frame line: nothing new
@@ -2438,17 +2446,26 @@ static int upload_uniforms(void)
     if (chunk != g_uchunk && need != cc + cvu + cat + cfu) {
         /* The arena moved on to another chunk: everything goes again, there. */
         dc = dvu = dat = dfu = 1;
+        full_copy = 1;
         dst = (uint8_t *)arena_alloc(cc + cvu + cat + cfu, &chunk, &off);
         if (!dst) return 0;
     }
     g_uchunk = chunk;
     if (dc)  { memcpy(dst + pos, g_consts, szc); g_off_c = off + pos; pos += cc; g_consts_dirty = 0; }
-    if (dvu) { memcpy(dst + pos, g_vu, g_vu_size); memcpy(g_vu_sent, g_vu, g_vu_size);
-               g_off_vu = off + pos; pos += cvu; }
+    if (dvu) {
+        memcpy(dst + pos, g_vu, g_vu_size);
+        if (full_copy) memcpy(g_vu_sent, g_vu, g_vu_size);
+        else if (vu_lo < vu_hi) memcpy(g_vu_sent + vu_lo, g_vu + vu_lo, vu_hi - vu_lo);
+        g_off_vu = off + pos; pos += cvu;
+    }
     if (dat) { memcpy(dst + pos, &g_attr, sizeof g_attr); g_attr_sent = g_attr;
                g_off_at = off + pos; pos += cat; }
-    if (dfu) { memcpy(dst + pos, g_fu, g_fu_size); memcpy(g_fu_sent, g_fu, g_fu_size);
-               g_off_fu = off + pos; }
+    if (dfu) {
+        memcpy(dst + pos, g_fu, g_fu_size);
+        if (full_copy) memcpy(g_fu_sent, g_fu, g_fu_size);
+        else if (fu_lo < fu_hi) memcpy(g_fu_sent + fu_lo, g_fu + fu_lo, fu_hi - fu_lo);
+        g_off_fu = off + pos;
+    }
     return 1;
 }
 
@@ -2660,13 +2677,22 @@ static int encode_state(uint32_t cls, VkPrimitiveTopology topo)
         p_SetFrontFace(g_cb, wind ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
         E.wind = wind;
     }
-    /* Polygon offset, as glPolygonOffset's units and factor. */
+    /* Polygon offset, as glPolygonOffset's units and factor. Toggle
+     * depthBiasEnable dynamically so Early-Z / Hi-Z / LRZ stays active on
+     * the ~95% of draws without polygon offset. */
     {
-        float bu = g_rs.poly_offset ? g_rs.poly_offset_units : 0.0f;
-        float bf = g_rs.poly_offset ? g_rs.poly_offset_factor : 0.0f;
-        if (!E.valid || E.bias_u != bu || E.bias_f != bf) {
-            vkCmdSetDepthBias(g_cb, bu, 0.0f, bf);
-            E.bias_u = bu; E.bias_f = bf;
+        int ben = g_rs.poly_offset ? 1 : 0;
+        if (!E.valid || E.bias_en != ben) {
+            p_SetDepthBiasEnable(g_cb, ben ? VK_TRUE : VK_FALSE);
+            E.bias_en = ben;
+        }
+        if (ben) {
+            float bu = g_rs.poly_offset_units;
+            float bf = g_rs.poly_offset_factor;
+            if (!E.valid || E.bias_u != bu || E.bias_f != bf) {
+                vkCmdSetDepthBias(g_cb, bu, 0.0f, bf);
+                E.bias_u = bu; E.bias_f = bf;
+            }
         }
     }
     if (!E.valid || memcmp(&E.sc, &sc, sizeof sc)) { vkCmdSetScissor(g_cb, 0, 1, &sc); E.sc = sc; }
@@ -2694,6 +2720,24 @@ static int encode_state(uint32_t cls, VkPrimitiveTopology topo)
     return 1;
 }
 
+/* Transition any bound render-target texture to SHADER_READ_ONLY_OPTIMAL
+ * outside the active pass, only when a draw actually samples it. */
+static void ensure_bound_textures_readable(void)
+{
+    uint32_t rt_col = rt_ok(g_cur_rt) ? g_rt[g_cur_rt - 1].color : 0;
+    int u;
+    for (u = 0; u < 4; u++) {
+        uint32_t h = g_bound[u];
+        if (!tex_ok(h) || h == rt_col) continue;
+        if (g_tex[h - 1].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            enc_end();
+            frame_begin();
+            if (!g_cb) return;
+            tex_layout(&g_tex[h - 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+}
+
 static void draw_do(int prim, uint32_t count);
 static void vk_draw(int prim, uint32_t count)
 {
@@ -2710,6 +2754,7 @@ static void draw_do(int prim, uint32_t count)
         if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
         if (!nocull) return;                          /* front and back culled */
     }
+    ensure_bound_textures_readable();
     if (!enc_begin()) return;
     switch (prim) {
     case NV2A_PRIM_POINTS:
@@ -2780,6 +2825,7 @@ static void vk_draw_indexed(int prim, uint32_t count, int idx32)
     case NV2A_PRIM_TRIANGLE_FAN:   topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
     default:                       topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
     }
+    ensure_bound_textures_readable();
     if (!enc_begin()) return;
     if (!encode_state(cls, topo)) return;
     {
@@ -3081,7 +3127,6 @@ static void window_draw(NvkRT *rt)
     NvkFrame *f;
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
     VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    VkDescriptorSet ts;
     VkViewport vp;
     VkRect2D sc;
     VkResult r;
@@ -3119,6 +3164,7 @@ static void window_draw(NvkRT *rt)
     nw = (W.rot & 1) ? dh : dw;
     nh = (W.rot & 1) ? dw : dh;
 
+    tex_layout(&g_tex[rt->color - 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     barrier(g_cb, W.img[idx], VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     ca.imageView = W.view[idx];
@@ -3232,8 +3278,9 @@ static void vk_present(uint32_t h, uint32_t pw, uint32_t ph)
         g_t_last = now;
     }
     /* The pipeline cache, while the game runs: Android ends an app without
-     * telling it, so waiting for the report would lose a session's worth. */
-    if (g_pc_dirty && now_ms() - g_pc_saved_at > 20000.0) pcache_save();
+     * telling it, so waiting for the report would lose a session's worth.
+     * Saved every 60 s instead of 20 s to avoid periodic I/O hitches. */
+    if (g_pc_dirty && now_ms() - g_pc_saved_at > 60000.0) pcache_save();
 }
 
 /* ---- the rest ------------------------------------------------------------------------------------ */
@@ -3390,7 +3437,7 @@ static int device_init(void)
 
     GETP(BeginRendering); GETP(EndRendering); GETP(SetCullMode); GETP(SetFrontFace);
     GETP(SetPrimitiveTopology); GETP(SetDepthTestEnable); GETP(SetDepthWriteEnable);
-    GETP(SetDepthCompareOp); GETP(SetStencilTestEnable); GETP(SetStencilOp);
+    GETP(SetDepthCompareOp); GETP(SetStencilTestEnable); GETP(SetStencilOp); GETP(SetDepthBiasEnable);
     if (g_has_push_desc) {
         p_CmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
         if (!p_CmdPushDescriptorSetKHR) g_has_push_desc = 0;

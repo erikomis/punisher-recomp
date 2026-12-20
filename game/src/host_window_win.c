@@ -21,6 +21,7 @@
  * scripts/extract_xbe.py writes the XBE there from your own disc.
  */
 #include <windows.h>   /* MultiByteToWideChar for UTF-8 paths; lean+no min/max */
+#include <mmsystem.h>  /* timeBeginPeriod(1) for 1 ms Windows frame pacing */
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -61,15 +62,15 @@ void nv_window_wait_visible(void);
 void nv_window_wait_visible(void) { }   /* no Android-style surface loss */
 
 /* Anti-aliasing and picture preferences, from the environment:
- * PUNISHER_MSAA (samples, default 4), PUNISHER_SMAA (0/1, default 0),
- * PUNISHER_WIDESCREEN (0/1, default 0). */
+ * PUNISHER_MSAA (samples, default 2 -- 4x at 1080p/4K doubles VRAM bandwidth),
+ * PUNISHER_SMAA (0/1, default 0), PUNISHER_WIDESCREEN (0/1, default 0). */
 static int env_int(const char *name, int dflt)
 {
     const char *v = getenv(name);
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
-int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
+int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 2); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
 int nv_window_pref_widescreen(void);
@@ -191,6 +192,7 @@ static void *guest_thread(void *arg)
 {
     SDL_Event ev;
     (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     s_guest_rc = s_guest_main();
     memset(&ev, 0, sizeof ev);
     ev.type = s_guest_done_event;
@@ -224,12 +226,22 @@ static void note_refresh(void)
 
 /* ── Main loop ────────────────────────────────────────────────────────── */
 
+static void end_timer_period(void)
+{
+    timeEndPeriod(1);
+}
+
 int punisher_host_window_main(int (*guest_main)(void));
 int punisher_host_window_main(int (*guest_main)(void))
 {
     const char *e;
     int scale = 2, quit = 0, done = 0, w = 0, h = 0, ww, wh;
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+
+    /* 1 ms Win32 scheduler timer granularity so 60 FPS waits do not jitter
+     * on the default 15.6 ms system clock. */
+    if (timeBeginPeriod(1) == TIMERR_NOERROR)
+        atexit(end_timer_period);
 
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");

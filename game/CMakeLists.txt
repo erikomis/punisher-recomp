@@ -294,7 +294,7 @@ if(WIN32)
         src/nv2a_glue.c src/win32_d3d8_stubs.c
         ${XBOXRECOMP_DIR}/src/input/keyboard_sdl.c)
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
-    target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 Vulkan::Vulkan Threads::Threads)
+    target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 Vulkan::Vulkan Threads::Threads winmm)
 
     # SDL2.dll and the glslang/Vulkan DLLs must sit beside the executable.
     # MSYS2's import libraries point into /mingw64/bin, which is on PATH when

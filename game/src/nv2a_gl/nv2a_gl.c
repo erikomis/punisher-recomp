@@ -97,6 +97,10 @@
 #include <time.h>
 #include <stddef.h>
 
+#if defined(_WIN32)
+#  include <windows.h>   /* waitable timer used by pace_sleep() below */
+#endif
+
 #include "d3d8_swizzle.h"          /* swizzle + DXT helpers, header-only */
 
 #if defined(_WIN32)

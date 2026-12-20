@@ -8,7 +8,7 @@
  *   Kernel        152 imports, all routed by the toolkit's bridge
  *   Graphics      D3D8LTCG linked statically -> NV2A pushbuffers
  *
- * Threads (macOS and Android alike):
+ * Threads (macOS, Android and Windows alike):
  *   process main thread   SDL window + event pump + presents
  *   "guest-main" pthread  host_main() below, then the recompiled entry point
  *
@@ -23,10 +23,27 @@
 #include <stdint.h>
 #include <string.h>
 #include <signal.h>
+#if !defined(_WIN32)
 #include <unistd.h>
 #include <dlfcn.h>
-#if !defined(__APPLE__)
+#endif
+#if !defined(__APPLE__) && !defined(_WIN32)
 #include <ucontext.h>   /* Darwin: <signal.h> already has ucontext_t */
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#define usleep(us) Sleep(((us) + 999) / 1000)
+/* MinGW's CRT has _putenv_s; the POSIX names are not declared. */
+static int setenv(const char *name, const char *value, int overwrite)
+{
+    if (!overwrite && getenv(name))
+        return 0;
+    return _putenv_s(name, value);
+}
+static int unsetenv(const char *name)
+{
+    return _putenv_s(name, "");
+}
 #endif
 
 #include "kernel.h"
@@ -52,6 +69,7 @@ extern ptrdiff_t g_xbox_mem_offset;
 extern void xbe_entry_point(void);
 extern int  recomp_dispatch_init(void);
 extern void xbox_path_init(const char *game_dir, const char *save_dir);
+extern int  punisher_host_window_main(int (*guest_main)(void));
 
 /* The emulated MCPX APU (xemu-derived). DirectSound drives it directly. */
 typedef struct MCPXAPUState MCPXAPUState;
@@ -59,6 +77,49 @@ extern MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 extern MCPXAPUState *g_apu_state;
 
 /* ── Crash report ─────────────────────────────────────────────────────── */
+/* POSIX uses sigaction, an alternate signal stack and ucontext. On Windows
+ * the trapped MMIO ranges (APU, AC'97, USB OHCI) are answered through a
+ * vectored exception handler, like the toolkit's Win32 host template. */
+#if defined(_WIN32)
+
+static volatile int s_in_crash;
+
+static LONG CALLBACK win32_veh_handler(PEXCEPTION_POINTERS ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        uintptr_t fault =
+            (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+
+        /* Trapped hardware registers (APU, AC'97, USB OHCI): decode the
+         * faulting instruction, emulate the access and resume. */
+        if (xbox_VehMmioFault(ep))
+            return EXCEPTION_CONTINUE_EXECUTION;
+
+        if (!__atomic_exchange_n(&s_in_crash, 1, __ATOMIC_SEQ_CST)) {
+            fprintf(stderr,
+                    "\n[CRASH] access violation at RIP=0x%llX, "
+                    "fault addr=0x%llX (guest VA 0x%08X, %s)\n",
+                    (unsigned long long)ep->ContextRecord->Rip,
+                    (unsigned long long)fault,
+                    (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset),
+                    ep->ExceptionRecord->ExceptionInformation[0] ?
+                        "write" : "read");
+            fprintf(stderr,
+                    "  guest regs: eax=%08X ecx=%08X edx=%08X ebx=%08X\n"
+                    "              esi=%08X edi=%08X esp=%08X\n",
+                    g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_esp);
+            fflush(stderr);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void install_crash_handler(void)
+{
+    AddVectoredExceptionHandler(1, win32_veh_handler);
+}
+
+#else
 
 static volatile int s_in_crash;
 
@@ -194,6 +255,8 @@ static void install_crash_handler(void)
     install_fast_segv();
 #endif
 }
+
+#endif /* _WIN32 / POSIX */
 
 /* ── Boot ─────────────────────────────────────────────────────────────── */
 
@@ -559,11 +622,15 @@ static int host_main(void)
     xbox_OhciInit();
 
     xbox_kernel_init();
+#if !defined(_WIN32)
+    /* The toolkit's XISO VFS is POSIX-only. On Windows the disc is extracted
+     * into PUNISHER_GAME_DIR beforehand (see docs/WINDOWS_NOTES.md). */
     {
         const char *iso = getenv("PUNISHER_ISO");
         if (iso && *iso && !xiso_vfs_mount(iso, game_dir))
             fprintf(stderr, "[BOOT] PUNISHER_ISO set but %s could not be mounted\n", iso);
     }
+#endif
     xbox_path_init(game_dir, hdd_dir);
     xbox_kernel_bridge_init();
     g_esp = XBOX_STACK_TOP;
@@ -597,6 +664,13 @@ int main(int argc, char **argv)
     {
         extern void punisher_android_paths(void);
         punisher_android_paths();
+    }
+#elif defined(_WIN32)
+    /* %APPDATA%\punisher-recomp, env.txt and the log, before anything reads
+     * them. The host owns the Vulkan window from here on. */
+    {
+        extern void punisher_win32_paths(void);
+        punisher_win32_paths();
     }
 #endif
     printf("=== The Punisher (Xbox) - static recompilation ===\n");
@@ -641,6 +715,18 @@ int main(int argc, char **argv)
     setenv("RECOMP_USB", "1", 0);          /* emulated USB host ...        */
     setenv("RECOMP_USB_PADS", "1", 0);     /* ... with one pad on port 0   */
     setenv("RECOMP_KEYBOARD", "1", 0);     /* keyboard merged onto that pad */
+    /* [PATH]/[FILE]/[READ] print one line per translated path, open and
+     * read: a level streaming its packs wrote ~1 MB/min of log. Failed
+     * opens still print. Set RECOMP_FILE_TRACE=1 for the full trace. */
+    setenv("RECOMP_FILE_TRACE", "0", 0);
+    /* PUNISHER_WIDESCREEN=0/1, the name the hosts and env.txt use, is the
+     * front-end's RECOMP_WIDESCREEN (which wins when both are set). Without
+     * this only RECOMP_WIDESCREEN was read, outside the launcher's script. */
+    {
+        const char *w = getenv("PUNISHER_WIDESCREEN");
+        if (w && *w)
+            setenv("RECOMP_WIDESCREEN", w, 0);
+    }
 
     /* PUNISHER_RES: internal resolution, by the height it reaches at least
      * -- 480p, 720p, 1080p, 1440p, 4k (2160p), or a plain multiplier "x3".
@@ -672,7 +758,7 @@ int main(int argc, char **argv)
     }
 #if defined(__APPLE__) || defined(__ANDROID__) || defined(_WIN32)
     /* The GPU front-end (src/nv2a_gl) draws with Metal (Mac) or Vulkan
-     * (Android / Windows) into our window.
+     * (Android, Windows) into our window.
      * RECOMP_GL=0 falls back to the toolkit's CPU rasteriser + SDL window. */
     {
         const char *gl = getenv("RECOMP_GL");
@@ -684,6 +770,14 @@ int main(int argc, char **argv)
         unsetenv("RECOMP_GL");
     }
 #endif
+#if defined(_WIN32)
+    /* No POSIX host loop in the toolkit: the SDL/Vulkan host owns the main
+     * thread either way (the CPU rasteriser's GDI window is opened by the
+     * toolkit itself if RECOMP_FB_WINDOW is set). */
+    setenv("RECOMP_FB_WINDOW", "1", 0);
+    return punisher_host_window_main(host_main);
+#else
     setenv("RECOMP_FB_WINDOW", "1", 0);
     return xbox_HostWindowMain(host_main);
+#endif
 }

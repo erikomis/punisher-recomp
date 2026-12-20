@@ -44,6 +44,20 @@ public class PunisherActivity extends SDLActivity {
         }
     }
 
+    /* Start + Back held for two seconds (game/src/host_controllers.c): the
+     * native side sends this, then ends the process. Close the task here so
+     * the game leaves the screen and the recents list with it. */
+    static final int COMMAND_QUIT = COMMAND_USER + 1;   /* PUNISHER_ANDROID_QUIT */
+
+    @Override
+    protected boolean onUnhandledMessage(int command, Object param) {
+        if (command == COMMAND_QUIT) {
+            finishAndRemoveTask();
+            return true;
+        }
+        return super.onUnhandledMessage(command, param);
+    }
+
     @Override
     protected void onDestroy() {
         if (touch != null)

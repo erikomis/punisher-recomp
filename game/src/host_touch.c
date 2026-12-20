@@ -36,6 +36,15 @@ Java_io_github_erikomis_punisher_TouchControls_nativeState(
     atomic_store(&s_shown, shown ? 1 : 0);
 }
 
+/* BACK and START both held on the overlay: the quit gesture
+ * (host_controllers.c's punisher_quit_held times it). */
+int punisher_touch_quit_chord(void);
+int punisher_touch_quit_chord(void)
+{
+    const int both = XBOX_GAMEPAD_START | XBOX_GAMEPAD_BACK;
+    return atomic_load(&s_shown) && (atomic_load(&s_digital) & both) == both;
+}
+
 static void merge_stick(SHORT *dst, int v)
 {
     if (abs(v) > abs((int)*dst))

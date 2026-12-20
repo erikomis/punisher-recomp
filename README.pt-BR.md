@@ -1,4 +1,4 @@
-# The Punisher — recompilação estática para macOS (Android em seguida)
+# The Punisher — recompilação estática (macOS, Android, Windows)
 
 <a href="https://recomplauncher.com/game/punisher-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -7,8 +7,8 @@
 Port nativo de **The Punisher** (Xbox original, 2005, THQ/Volition, EUA,
 Title ID `54510018`, XDK 5849) para **macOS/arm64**, feito por recompilação
 estática. O código x86 do jogo é traduzido para C e compilado num executável
-nativo, e os gráficos rodam em Metal. Não é um emulador. O próximo alvo é
-Android/arm64 com Vulkan, usando o mesmo núcleo.
+nativo. Não é um emulador. Os gráficos rodam em Metal no macOS e em Vulkan no
+Android/arm64 e no Windows/x64, todos com o mesmo front-end NV2A.
 
 **A primeira missão é jogável.** O jogo:
 
@@ -37,6 +37,7 @@ Roda a 60 fps estáveis a 1080p num M4 Pro.
 | Estabilidade | ✅ o travamento do Start/vibração foi corrigido (a resposta do USB corria junto com o jogo; a trava DISPATCH do toolkit está ligada). Seis testes longos no Mac, 3×400 s pausando sem parar e 3×11 min jogando, todos limpos |
 | Fases seguintes | ❓ ainda não jogadas |
 | Android (Vulkan) | 🚧 já joga, em andamento: cerca de 50 fps no trecho mais pesado da primeira fase até agora (6.400 draws por frame), 60 nos mais leves, classe 720p com MSAA 4x, controles na tela. Por enquanto só compilado aqui: o build pelo launcher a partir do seu disco vem a seguir |
+| Windows (Vulkan) | ✅ já joga: título, perfis, menu do apartamento, missão War Zone (carregamento, cutscenes e gameplay da primeira fase, incluindo andar) verificados a 720p com teclado. 58–60 fps nos menus e cutscenes; os primeiros segundos de uma missão oscilam (40–55 fps) enquanto shaders e texturas são compilados/carregados e depois voltam a 60. Build MinGW-w64, o mesmo back-end Vulkan do Android; os arquivos do disco precisam ser extraídos (o VFS de ISO do toolkit é só POSIX). Veja [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md) |
 
 Opções gráficas:
 
@@ -101,10 +102,26 @@ O `scripts/package-recomplauncher.sh <versão>` gera o zip da release,
   nela.
 - Uns 3 GB livres para o C gerado e o build.
 
+Windows (shell **MINGW64** do MSYS2), usando Vulkan:
+
+- Pacotes do MSYS2 instalados por `scripts/windows/setup_deps.sh`: GCC
+  MinGW-w64, CMake, Ninja, `SDL2`, `glslang` e `vulkan-devel`.
+- GPU e driver com Vulkan 1.3.
+- Python 3.12 no `PATH`; o venv fica em `.venv\Scripts`.
+- O disco extraído em `game_files\` (veja a nota em
+  [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md)).
+
 ## Como compilar
 
 ```sh
 ISO="/caminho/para/Punisher, The (USA).iso" scripts/rebuild.sh
+```
+
+No Windows, pelo shell MINGW64 do MSYS2, depois de `scripts/windows/setup_deps.sh`:
+
+```sh
+ISO="E:/games/Punisher, The (USA).iso" scripts/rebuild.sh
+# -> game/build/punisher_recomp.exe
 ```
 
 O `scripts/rebuild.sh` roda as etapas abaixo, nesta ordem. Dá para rodar
@@ -125,6 +142,10 @@ qualquer uma sozinha pelo nome, por exemplo `scripts/rebuild.sh lift build`.
 PUNISHER_ISO="/caminho/para/Punisher, The (USA).iso" scripts/run_mac.sh
 ```
 
+No Windows, pelo mesmo shell MSYS2: `scripts/run_windows.sh`. Configurações,
+saves, logs e cache de shaders ficam em `%APPDATA%\punisher-recomp`; veja
+[docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md).
+
 **Teclado.** Ao conectar um controle, ele assume, e o teclado continua
 funcionando junto.
 
@@ -142,6 +163,12 @@ No controle, os botões seguem a posição: o X do PlayStation é o A. Black e
 White ficam em LB e RB. No DualShock 4 e no DualSense, a barra de luz fica
 vermelha.
 
+**Sair do jogo.** Segure **Start + Back** por dois segundos: no controle, no
+teclado (Enter + Backspace) ou nos botões de toque do Android. Funciona no
+macOS, no Windows e no Android, inclusive em tela cheia. Os jeitos do próprio
+sistema continuam valendo: fechar a janela, Cmd+Q no Mac, Alt+F4 no Windows.
+No Android o jogo também sai da lista de apps recentes.
+
 **Configurações** (variáveis de ambiente):
 
 | Variável | Padrão | Significado |
@@ -149,6 +176,7 @@ vermelha.
 | `PUNISHER_RES` | `1080p` | Resolução interna: `480p`, `720p`, `1080p`, `1440p`, `4k` ou um multiplicador como `x3`. O jogo desenha 640×480, e a GPU renderiza num múltiplo inteiro disso. |
 | `PUNISHER_MSAA` | `4` | Amostras de MSAA: 1, 2, 4 ou 8. |
 | `PUNISHER_SMAA` | `0` | `1` liga o SMAA. |
+| `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais (experimental). |
 | `RECOMP_GL_ANISO` | `16` | Nível do filtro anisotrópico. |
 | `PUNISHER_WINDOW_SCALE` | | Tamanho da janela, em múltiplos de 640×480. |
 | `PUNISHER_CONTROLLER_DB` | | Mapeamentos extras de controle para o SDL (formato gamecontrollerdb.txt). |
@@ -233,11 +261,11 @@ detalhes estão em comentários no próprio código.
 
 | Caminho | Conteúdo |
 |---|---|
-| [`game/`](game/) | O port: `main.c` (boot, ambiente, ganchos do D3D), o renderizador (`src/nv2a_gl`, `src/nv2a_metal`), a janela e os controles do Mac, e o `CMakeLists.txt` |
+| [`game/`](game/) | O port: `main.c` (boot, ambiente, ganchos do D3D), o renderizador (`src/nv2a_gl`, `src/nv2a_metal`, `src/nv2a_vulkan`), as janelas (`src/host_window_mac.m`, `src/host_android.c`, `src/host_window_win.c`) e o `CMakeLists.txt` |
 | [`patches/`](patches/) | O patch do toolkit sobre o xboxrecomp v0.19.0 |
 | [`punisher.sh`](punisher.sh), [`recomplauncher.json`](recomplauncher.json) | O único programa que o RecompLauncher executa (`--prepare` compila, `--play` joga) e o arquivo que diz a ele como |
 | [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh`, `package-recomplauncher.sh` |
-| [`docs/`](docs/) | Anotações, incluindo a pesquisa do Android |
+| [`docs/`](docs/) | Anotações, incluindo a pesquisa do Android e as [notas do build no Windows](docs/WINDOWS_NOTES.md) |
 
 ## Créditos e licença
 

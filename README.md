@@ -19,7 +19,11 @@ front-end.
 - drops you into the first level (the New York crack-house alley) with the
   third-person player, enemies, the HUD, audio and input working.
 
-It runs at a steady 60 fps at 1080p on an M4 Pro.
+It runs at a steady 60 fps at 1080p on an M4 Pro, and at 60 fps in
+gameplay on an Android tablet. The text is in Brazilian Portuguese by
+default, built from your own disc; English is one switch away.
+
+What is done and what comes next is in [ROADMAP.md](ROADMAP.md).
 
 > **No game data is included.** You need your own copy of the game, as an
 > XISO image of the original disc. The build extracts the executable from
@@ -37,8 +41,12 @@ It runs at a steady 60 fps at 1080p on an M4 Pro.
 | Controllers (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ supported through SDL2, but not yet tested on real hardware |
 | Stability | ✅ the Start/rumble hang is fixed (the USB completion raced the title; the toolkit's DISPATCH gate is on). Six long runs on the Mac, 3×400 s pausing non-stop and 3×11 min of play, all clean |
 | Later levels | ❓ not played yet |
-| Android (Vulkan) | 🚧 plays, in progress: about 50 fps in the heaviest stretch of the first level so far (6,400 draws a frame), 60 in lighter ones, 720p class with MSAA 4x, on-screen controls. Built here only for now: a launcher build from your own disc comes next |
+| Android (Vulkan) | 🚧 plays: **60 fps locked in gameplay**, including the heaviest frame of the first level (6,459 draws), at 720p class (1280×960) with MSAA 4x and on-screen controls. In-engine cutscenes run at 45–57 fps and the tablet warms up to about 80 °C; both are being worked on. Built here only for now: an APK built from your own disc comes next |
 | Windows (Vulkan) | ✅ plays: title, profiles, apartment menu, War Zone mission (loading, cutscenes, first-mission gameplay and movement) verified at 720p with keyboard input. 58-60 fps in menus and cutscenes; the first seconds of a mission hitch (40-55 fps) while shaders and textures are built/loaded and settle at 60. MinGW-w64 build, same Vulkan back end as Android; disc files must be extracted (the toolkit's ISO VFS is POSIX-only). See [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md) |
+
+| Brazilian Portuguese | ✅ menus, the seven text tables (1,356 strings) and 2,183 subtitles and tutorials in 97 level archives. Rebuilt from your own disc by [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` plays the original English |
+| Installer (macOS, Windows) | ✅ double-click `Instalar The Punisher (Mac).command` or `Instalar The Punisher (Windows).bat`: pick the ISO, language, resolution, MSAA and widescreen; it builds the game and puts a shortcut on the Desktop |
+| Releases | v0.1.0 for macOS (2026-12-19). Android and Windows not yet |
 
 Graphics options:
 
@@ -176,6 +184,7 @@ game also leaves the recents list.
 | `PUNISHER_RES` | `1080p` | Internal resolution: `480p`, `720p`, `1080p`, `1440p`, `4k`, or a multiplier such as `x3`. The game draws 640×480 and the GPU renders it at a whole multiple of that. |
 | `PUNISHER_MSAA` | `4` | MSAA sample count: 1, 2, 4 or 8. |
 | `PUNISHER_SMAA` | `0` | `1` turns SMAA on. |
+| `PUNISHER_LANG` | `pt-br` | `pt-br` plays the Brazilian Portuguese translation (built from the disc on first run), `en` the original English. |
 | `PUNISHER_WIDESCREEN` | `0` | `1` widens the picture to 16:9, with no black bars at the sides (experimental). |
 | `RECOMP_GL_ANISO` | `16` | Anisotropic filtering level. |
 | `PUNISHER_WINDOW_SCALE` | | Window size as a multiple of 640×480. |
@@ -263,6 +272,9 @@ These are useful when something looks wrong:
 | [`patches/`](patches/) | The toolkit patch over xboxrecomp v0.19.0 |
 | [`punisher.sh`](punisher.sh), [`recomplauncher.json`](recomplauncher.json) | The one program RecompLauncher runs (`--prepare` builds, `--play` plays) and the file that tells it how |
 | [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh`, `package-recomplauncher.sh` |
+| [`installer/`](installer/) | The graphical installer for macOS and Windows (`punisher_installer.py`), opened by the `Instalar The Punisher` files at the top |
+| [`mods/pt-br/`](mods/pt-br/) | The Brazilian Portuguese translation, as text only; the game archives are built from your disc |
+| [`ROADMAP.md`](ROADMAP.md) | What is done and what comes next |
 | [`docs/`](docs/) | Notes, including the Android research and [Windows build notes](docs/WINDOWS_NOTES.md) |
 
 ## Credits and licence

@@ -18,7 +18,11 @@ Android/arm64 e no Windows/x64, todos com o mesmo front-end NV2A.
 - coloca você na primeira fase (o beco do crack-house em Nova York), com o
   personagem em terceira pessoa, inimigos, HUD, áudio e controle funcionando.
 
-Roda a 60 fps estáveis a 1080p num M4 Pro.
+Roda a 60 fps estáveis a 1080p num M4 Pro, e a 60 fps no gameplay num
+tablet Android. Os textos vêm em português do Brasil por padrão, montados a
+partir do seu próprio disco; o inglês continua a uma chave de distância.
+
+O que já foi feito e o que vem a seguir está no [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md).
 
 > **Nenhum dado do jogo está incluído.** Você precisa da sua própria cópia,
 > como imagem XISO do disco original. O build extrai o executável dessa
@@ -36,8 +40,12 @@ Roda a 60 fps estáveis a 1080p num M4 Pro.
 | Controles (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ suportados via SDL2, mas ainda não testados com controle de verdade |
 | Estabilidade | ✅ o travamento do Start/vibração foi corrigido (a resposta do USB corria junto com o jogo; a trava DISPATCH do toolkit está ligada). Seis testes longos no Mac, 3×400 s pausando sem parar e 3×11 min jogando, todos limpos |
 | Fases seguintes | ❓ ainda não jogadas |
-| Android (Vulkan) | 🚧 já joga, em andamento: cerca de 50 fps no trecho mais pesado da primeira fase até agora (6.400 draws por frame), 60 nos mais leves, classe 720p com MSAA 4x, controles na tela. Por enquanto só compilado aqui: o build pelo launcher a partir do seu disco vem a seguir |
+| Android (Vulkan) | 🚧 já joga: **60 fps travados no gameplay**, inclusive no frame mais pesado da primeira fase (6.459 draws), em classe 720p (1280×960) com MSAA 4x e controles na tela. As cutscenes no motor do jogo rodam entre 45 e 57 fps e o tablet esquenta até uns 80 °C; as duas coisas estão em andamento. Por enquanto só compilado aqui: o APK montado a partir do seu disco vem a seguir |
 | Windows (Vulkan) | ✅ já joga: título, perfis, menu do apartamento, missão War Zone (carregamento, cutscenes e gameplay da primeira fase, incluindo andar) verificados a 720p com teclado. 58–60 fps nos menus e cutscenes; os primeiros segundos de uma missão oscilam (40–55 fps) enquanto shaders e texturas são compilados/carregados e depois voltam a 60. Build MinGW-w64, o mesmo back-end Vulkan do Android; os arquivos do disco precisam ser extraídos (o VFS de ISO do toolkit é só POSIX). Veja [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md) |
+
+| Português do Brasil | ✅ menus, as sete tabelas de texto (1.356 textos) e 2.183 legendas e tutoriais em 97 arquivos de fase. Remontado a partir do seu disco por [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` joga no inglês original |
+| Instalador (macOS, Windows) | ✅ dois cliques em `Instalar The Punisher (Mac).command` ou `Instalar The Punisher (Windows).bat`: escolha a ISO, o idioma, a resolução, o MSAA e o widescreen; ele compila o jogo e cria um atalho na Mesa |
+| Releases | v0.1.0 para macOS (2026-12-19). Android e Windows ainda não |
 
 Opções gráficas:
 
@@ -176,6 +184,7 @@ No Android o jogo também sai da lista de apps recentes.
 | `PUNISHER_RES` | `1080p` | Resolução interna: `480p`, `720p`, `1080p`, `1440p`, `4k` ou um multiplicador como `x3`. O jogo desenha 640×480, e a GPU renderiza num múltiplo inteiro disso. |
 | `PUNISHER_MSAA` | `4` | Amostras de MSAA: 1, 2, 4 ou 8. |
 | `PUNISHER_SMAA` | `0` | `1` liga o SMAA. |
+| `PUNISHER_LANG` | `pt-br` | `pt-br` joga com a tradução para português do Brasil (montada a partir do disco na primeira vez), `en` no inglês original. |
 | `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais (experimental). |
 | `RECOMP_GL_ANISO` | `16` | Nível do filtro anisotrópico. |
 | `PUNISHER_WINDOW_SCALE` | | Tamanho da janela, em múltiplos de 640×480. |
@@ -265,6 +274,9 @@ detalhes estão em comentários no próprio código.
 | [`patches/`](patches/) | O patch do toolkit sobre o xboxrecomp v0.19.0 |
 | [`punisher.sh`](punisher.sh), [`recomplauncher.json`](recomplauncher.json) | O único programa que o RecompLauncher executa (`--prepare` compila, `--play` joga) e o arquivo que diz a ele como |
 | [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh`, `package-recomplauncher.sh` |
+| [`installer/`](installer/) | O instalador gráfico de macOS e Windows (`punisher_installer.py`), aberto pelos arquivos `Instalar The Punisher` na raiz |
+| [`mods/pt-br/`](mods/pt-br/) | A tradução para português do Brasil, só o texto; os arquivos do jogo são montados a partir do seu disco |
+| [`ROADMAP.pt-BR.md`](ROADMAP.pt-BR.md) | O que já foi feito e o que vem a seguir |
 | [`docs/`](docs/) | Anotações, incluindo a pesquisa do Android e as [notas do build no Windows](docs/WINDOWS_NOTES.md) |
 
 ## Créditos e licença

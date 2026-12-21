@@ -5,6 +5,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PUNISHER_GAME_DIR="${PUNISHER_GAME_DIR:-$ROOT/game_files}"
 export PUNISHER_ISO="${PUNISHER_ISO:-$HOME/Downloads/Punisher, The (USA)/Punisher, The (USA).iso}"
+if [ "${PUNISHER_LANG:-pt-br}" = "pt-br" ] && [ ! -f "$PUNISHER_GAME_DIR/data/tables.vpp" ] \
+   && [ -f "$ROOT/mods/pt-br/strings_ptbr.json" ] && [ -f "$PUNISHER_ISO" ] \
+   && command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT/scripts/build_ptbr_mod.py" --iso "$PUNISHER_ISO" --install-dir "$PUNISHER_GAME_DIR" || true
+fi
 export RECOMP_AC97_READY="${RECOMP_AC97_READY:-1}"
 export RECOMP_VBLANK="${RECOMP_VBLANK:-paced}"
 export RECOMP_TITLE_KEVENTS="${RECOMP_TITLE_KEVENTS:-1}"

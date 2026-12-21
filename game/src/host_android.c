@@ -223,6 +223,10 @@ void punisher_android_paths(void)
     snprintf(hdd, sizeof hdd, "%s/hdd", dir);
     mkdir(hdd, 0755);
     set_default_path("PUNISHER_HDD_DIR", hdd, NULL);
+    /* Create data/ with the app's own UID so adb-pushed overlay mods (e.g.
+     * PT-BR tables.vpp) are always readable under Android FUSE storage. */
+    snprintf(hdd, sizeof hdd, "%s/data", dir);
+    mkdir(hdd, 0755);
     /* The renderer keeps its shader and pipeline caches under
      * <JSRF_SAVE_DIR>/shaders (the front-end's name for it). */
     set_default_path("JSRF_SAVE_DIR", dir, NULL);

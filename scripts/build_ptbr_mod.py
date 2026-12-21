@@ -116,43 +116,60 @@ def pack_vpp_v3(header, align, entries):
 
 
 def apply_strings_tbl(raw_bytes, translations, fold_unsupported=True):
+    """Replace only En: lines of every translated #N block in strings.tbl."""
     text = raw_bytes.decode("latin1")
+    lines = text.splitlines(keepends=True)
+    out = []
+    cur_tr = None
     replaced = 0
+    id_re = re.compile(r'^#(\d+)\s*$')
+    en_re = re.compile(r'^(En:\s*")(.*)(".*)$', re.S)
 
-    def repl(match):
-        nonlocal replaced
-        prefix, idx, en_prefix, old_val, quote = match.groups()
-        if idx in translations:
-            new_val = translations[idx]
-            if fold_unsupported:
-                new_val = new_val.translate(SAFE_FOLD)
-            replaced += 1
-            return f'{prefix}{idx}{en_prefix}{new_val}{quote}'
-        return match.group(0)
-
-    pattern = re.compile(r'^(#)(\d+)(\r?\nEn:\s*")(.*)(")', re.M)
-    out_text = pattern.sub(repl, text)
-    return out_text.encode("latin1", errors="replace"), replaced
+    for line in lines:
+        m = id_re.match(line)
+        if m:
+            cur_id = m.group(1)
+            if cur_id in translations:
+                val = translations[cur_id]
+                if fold_unsupported:
+                    val = val.translate(SAFE_FOLD)
+                cur_tr = val
+            else:
+                cur_tr = None
+            out.append(line)
+            continue
+        if cur_tr is not None:
+            em = en_re.match(line)
+            if em:
+                q_idx = line.rfind('"')
+                tail = line[q_idx:]
+                out.append(f'{em.group(1)}{cur_tr}{tail}')
+                replaced += 1
+                cur_tr = None
+                continue
+        out.append(line)
+    return "".join(out).encode("latin1", errors="replace"), replaced
 
 
 def apply_en_map_tbl(raw_bytes, translations, fold_unsupported=True):
+    """Replace only En: "..." lines whose English string matches translations."""
     text = raw_bytes.decode("latin1")
+    lines = text.splitlines(keepends=True)
+    out = []
     replaced = 0
+    en_re = re.compile(r'^(.*?\bEn:\s*")([^"]*)(".*)$', re.S)
 
-    def repl(match):
-        nonlocal replaced
-        en_prefix, old_val, quote = match.groups()
-        if old_val in translations:
-            new_val = translations[old_val]
+    for line in lines:
+        em = en_re.match(line)
+        if em and em.group(2) in translations:
+            val = translations[em.group(2)]
             if fold_unsupported:
-                new_val = new_val.translate(SAFE_FOLD)
+                val = val.translate(SAFE_FOLD)
             replaced += 1
-            return f'{en_prefix}{new_val}{quote}'
-        return match.group(0)
-
-    pattern = re.compile(r'(En:\s*")([^"]*)(")')
-    out_text = pattern.sub(repl, text)
-    return out_text.encode("latin1", errors="replace"), replaced
+            out.append(f'{em.group(1)}{val}{em.group(3)}')
+            continue
+        out.append(line)
+    return "".join(out).encode("latin1", errors="replace"), replaced
 
 
 def main():
@@ -160,6 +177,10 @@ def main():
     ap.add_argument("--iso", required=True, help="Path to The Punisher (USA) Xbox ISO")
     ap.add_argument("--mod-dir", default="mods/pt-br")
     ap.add_argument("--out", default="mods/pt-br/data/tables.vpp")
+    ap.add_argument("--install-dir", default=None,
+                    help="Also install to <dir>/data/tables.vpp (e.g. game_files)")
+    ap.add_argument("--push-android", action="store_true",
+                    help="Push built tables.vpp to a connected Android device via adb")
     ap.add_argument("--keep-tildes", action="store_true",
                     help="Keep raw ã/õ/Ç bytes without folding to VF2-verified glyphs")
     args = ap.parse_args()
@@ -195,12 +216,33 @@ def main():
                 item[2], n = apply_en_map_tbl(item[2], tr, not args.keep_tildes)
                 total_replaced += n
                 print(f"  [PT-BR] {item[1]:24s}: {n:4d} strings")
+        if low == "strings.tbl" or low in en_tables:
+            for ln, line in enumerate(item[2].decode("latin1").splitlines(), 1):
+                if len(line) > 250:
+                    print(f"  [WARN] {item[1]}:{ln} is {len(line)} bytes (>250; may overflow Xbox parser)",
+                          file=sys.stderr)
 
     out_bytes = pack_vpp_v3(header, align, entries)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "wb") as f:
         f.write(out_bytes)
     print(f"[PT-BR] Wrote {args.out} ({len(out_bytes)} bytes, {total_replaced} total strings translated)")
+
+    if args.install_dir:
+        dst = os.path.join(args.install_dir, "data", "tables.vpp")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(out_bytes)
+        print(f"[PT-BR] Installed {dst}")
+
+    if args.push_android:
+        import subprocess
+        remote_dir = "/sdcard/Android/data/io.github.erikomis.punisher/files/data"
+        remote_vpp = f"{remote_dir}/tables.vpp"
+        subprocess.run(["adb", "shell", f"mkdir -p {remote_dir} && chmod 777 {remote_dir}"], check=True)
+        subprocess.run(["adb", "push", args.out, remote_vpp], check=True)
+        subprocess.run(["adb", "shell", f"chmod 666 {remote_vpp}"], check=True)
+        print(f"[PT-BR] Pushed to Android: {remote_vpp}")
 
 
 if __name__ == "__main__":

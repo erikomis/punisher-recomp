@@ -232,6 +232,31 @@ void punisher_android_paths(void)
     set_default_path("JSRF_SAVE_DIR", dir, NULL);
     fprintf(stderr, "[ANDROID] data folder %s\n", dir);
     read_env_file(dir);
+    /* Optional language switch (PUNISHER_LANG=en vs pt-br): swap data/ and
+     * data.ptbr_off/ in O(1) so users can toggle PT-BR and English freely. */
+    {
+        const char *lang = getenv("PUNISHER_LANG");
+        char d_on[1024], d_off[1024], vpp_on[1024], vpp_off[1024];
+        struct stat st;
+        snprintf(d_on, sizeof d_on, "%s/data", dir);
+        snprintf(d_off, sizeof d_off, "%s/data.ptbr_off", dir);
+        snprintf(vpp_on, sizeof vpp_on, "%s/tables.vpp", d_on);
+        snprintf(vpp_off, sizeof vpp_off, "%s/tables.vpp", d_off);
+        if (lang && (strcmp(lang, "en") == 0 || strcmp(lang, "EN") == 0)) {
+            if (stat(vpp_on, &st) == 0 && stat(d_off, &st) != 0) {
+                if (rename(d_on, d_off) == 0)
+                    mkdir(d_on, 0755);
+            }
+            fprintf(stderr, "[ANDROID] language: English (original)\n");
+        } else {
+            if (stat(vpp_off, &st) == 0) {
+                rmdir(d_on); /* remove empty placeholder if present */
+                rename(d_off, d_on);
+            }
+            fprintf(stderr, "[ANDROID] language: %s\n",
+                    stat(vpp_on, &st) == 0 ? "PT-BR" : "English (no PT-BR overlay installed)");
+        }
+    }
 }
 
 int punisher_host_window_main(int (*guest_main)(void));

@@ -6,6 +6,7 @@ game/src/recomp/gen/
 # Game files: never commit anything from the disc
 game_files/
 mods/*/data/
+punisher_config.json
 *.iso
 *.xbe
 # Toolkit clone (our changes live in patches/)

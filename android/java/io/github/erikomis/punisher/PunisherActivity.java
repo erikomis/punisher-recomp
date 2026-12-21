@@ -1,16 +1,28 @@
 package io.github.erikomis.punisher;
 
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileReader;
+import java.io.FileWriter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.libsdl.app.SDLActivity;
@@ -41,6 +53,103 @@ public class PunisherActivity extends SDLActivity {
             touch = new TouchControls(this, env);
             mLayout.addView(touch, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            addLanguageButton(env);
+        }
+    }
+
+    /* Discreet top-right language pill (PT / EN) so the player can toggle
+     * between Brazilian Portuguese and original English without touching files. */
+    private void addLanguageButton(Map<String, String> env) {
+        float dp = getResources().getDisplayMetrics().density;
+        String lang = env.get("PUNISHER_LANG");
+        boolean isEn = lang != null && lang.equalsIgnoreCase("en");
+        TextView btn = new TextView(this);
+        btn.setText(isEn ? "EN" : "PT");
+        btn.setTextColor(0xCCFFFFFF);
+        btn.setTextSize(11f);
+        btn.setGravity(Gravity.CENTER);
+        int padH = (int) (10 * dp), padV = (int) (4 * dp);
+        btn.setPadding(padH, padV, padH, padV);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x55000000);
+        bg.setStroke((int) Math.max(1, dp), 0x66FFFFFF);
+        bg.setCornerRadius(14 * dp);
+        btn.setBackground(bg);
+        btn.setOnClickListener(v -> showLanguageDialog());
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.topMargin = (int) (10 * dp);
+        lp.rightMargin = (int) (58 * dp);
+        mLayout.addView(btn, lp);
+    }
+
+    private void showLanguageDialog() {
+        File dir = getExternalFilesDir(null);
+        if (dir == null) dir = getFilesDir();
+        final File baseDir = dir;
+        boolean hasPtBr = new File(baseDir, "data/tables.vpp").exists()
+                || new File(baseDir, "data.ptbr_off/tables.vpp").exists();
+        String cur = readEnv().get("PUNISHER_LANG");
+        int checked = (cur != null && cur.equalsIgnoreCase("en")) ? 1 : 0;
+        String[] items = new String[] {
+                hasPtBr ? "Português (Brasil)" : "Português (Brasil) [mod não instalado]",
+                "English (Original)"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Idioma / Language")
+                .setSingleChoiceItems(items, checked, (dlg, which) -> {
+                    dlg.dismiss();
+                    if (which == 0 && !hasPtBr) {
+                        Toast.makeText(this,
+                                "Instale o pacote PT-BR via build_ptbr_mod.py --push-android",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    String target = (which == 1) ? "en" : "pt-br";
+                    saveEnvKey(baseDir, "PUNISHER_LANG", target);
+                    Toast.makeText(this,
+                            which == 1 ? "Switching to English..." : "Mudando para Português (BR)...",
+                            Toast.LENGTH_SHORT).show();
+                    Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                    if (i != null) {
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                        startActivity(i);
+                    }
+                    finish();
+                    Runtime.getRuntime().exit(0);
+                })
+                .setNegativeButton("Cancelar", (dlg, w) -> hideSystemBars())
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void saveEnvKey(File dir, String key, String value) {
+        File f = new File(dir, "env.txt");
+        List<String> lines = new ArrayList<>();
+        boolean replaced = false;
+        if (f.exists()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    String t = line.trim();
+                    if (!t.startsWith("#") && t.startsWith(key + "=")) {
+                        lines.add(key + "=" + value);
+                        replaced = true;
+                    } else {
+                        lines.add(line);
+                    }
+                }
+            } catch (java.io.IOException ignored) {}
+        }
+        if (!replaced) lines.add(key + "=" + value);
+        try (BufferedWriter w = new BufferedWriter(new FileWriter(f, false))) {
+            for (String l : lines) {
+                w.write(l);
+                w.newLine();
+            }
+        } catch (java.io.IOException e) {
+            Log.e("Punisher", "failed to write env.txt", e);
         }
     }
 

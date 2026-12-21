@@ -27,14 +27,14 @@ mkdir -p "$STAGE" "$ROOT/out"
 # stay out of the Mac zip.
 { git ls-files; echo punisher.sh; echo recomplauncher.json; echo scripts/package-recomplauncher.sh; } \
     | LC_ALL=C sort -u \
-    | grep -v -E '^(android/|scripts/android/|docs/.*\.png$)' \
+    | grep -v -E '^(android/|scripts/android/|docs/.*\.png$|Instalar The Punisher \(Windows\)\.)' \
     | grep -v -E '\.(iso|xiso|xbe)$' \
     | while IFS= read -r f; do
         [ -f "$f" ] || continue
         mkdir -p "$STAGE/$(dirname "$f")"
         cp -p "$f" "$STAGE/$f"
     done
-chmod +x "$STAGE/punisher.sh" "$STAGE"/scripts/*.sh
+chmod +x "$STAGE/punisher.sh" "$STAGE"/scripts/*.sh "$STAGE/installer/punisher_installer.py" "$STAGE/Instalar The Punisher (Mac).command" 2>/dev/null || true
 
 # Nothing generated or from the disc may have slipped in.
 if find "$STAGE" \( -path '*/recomp/gen/*' -o -name 'default.xbe' -o -name '*.iso' \) | grep -q .; then

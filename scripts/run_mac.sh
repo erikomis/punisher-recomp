@@ -5,10 +5,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PUNISHER_GAME_DIR="${PUNISHER_GAME_DIR:-$ROOT/game_files}"
 export PUNISHER_ISO="${PUNISHER_ISO:-$HOME/Downloads/Punisher, The (USA)/Punisher, The (USA).iso}"
-if [ "${PUNISHER_LANG:-pt-br}" = "pt-br" ] && [ ! -f "$PUNISHER_GAME_DIR/data/tables.vpp" ] \
-   && [ -f "$ROOT/mods/pt-br/strings_ptbr.json" ] && [ -f "$PUNISHER_ISO" ] \
-   && command -v python3 >/dev/null 2>&1; then
-  python3 "$ROOT/scripts/build_ptbr_mod.py" --iso "$PUNISHER_ISO" --install-dir "$PUNISHER_GAME_DIR" || true
+LANG_CHOICE="${PUNISHER_LANG:-pt-br}"
+if [ "$LANG_CHOICE" = "en" ] || [ "$LANG_CHOICE" = "EN" ]; then
+  if [ -f "$PUNISHER_GAME_DIR/data/tables.vpp" ] && [ ! -e "$PUNISHER_GAME_DIR/data.ptbr_off" ]; then
+    mv "$PUNISHER_GAME_DIR/data" "$PUNISHER_GAME_DIR/data.ptbr_off"
+  fi
+else
+  if [ -f "$PUNISHER_GAME_DIR/data.ptbr_off/tables.vpp" ]; then
+    rmdir "$PUNISHER_GAME_DIR/data" 2>/dev/null || true
+    mv "$PUNISHER_GAME_DIR/data.ptbr_off" "$PUNISHER_GAME_DIR/data"
+  elif [ ! -f "$PUNISHER_GAME_DIR/data/tables.vpp" ] \
+     && [ -f "$ROOT/mods/pt-br/strings_ptbr.json" ] && [ -f "$PUNISHER_ISO" ] \
+     && command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT/scripts/build_ptbr_mod.py" --iso "$PUNISHER_ISO" --install-dir "$PUNISHER_GAME_DIR" || true
+  fi
 fi
 export RECOMP_AC97_READY="${RECOMP_AC97_READY:-1}"
 export RECOMP_VBLANK="${RECOMP_VBLANK:-paced}"

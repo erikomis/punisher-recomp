@@ -1,0 +1,7 @@
+[
+  {
+    "start": "0x0032FAE4",
+    "observed": true,
+    "note": "Indirect-call target observed at runtime (ICALL failure in punisher.log); decodes as a function body. XPP MU (Memory Unit) init, called through the table at 0x0032F95C."
+  }
+]

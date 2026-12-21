@@ -12,6 +12,7 @@ UPSTREAM=https://github.com/sp00nznet/xboxrecomp.git
 FORK=https://github.com/erikomis/xboxrecomp.git
 BASE=e71693bb389e604cefd2f39dc35cc18b1a8ff5c2     # v0.19.0 "Out of Turn"
 PATCH="$ROOT/patches/xboxrecomp-v0.19.0-punisher.patch"
+MINGW_PATCH="$ROOT/patches/xboxrecomp-mingw-windows.patch"
 
 if [ -d "$DIR/.git" ]; then
     echo "toolkit already at $DIR (delete it to start over)"; exit 0
@@ -25,3 +26,8 @@ else
     git -C "$DIR" apply --index "$PATCH"
     echo "applied $(basename "$PATCH")"
 fi
+# MinGW/MSYS2 host fixes (not in the fork yet): GNU ld needs the whole-archive
+# group on Windows too, usleep is POSIX, and RECOMP_FILE_TRACE=0 quiets the
+# per-file [PATH]/[FILE]/[READ] trace.
+git -C "$DIR" apply --whitespace=nowarn "$MINGW_PATCH"
+echo "applied $(basename "$MINGW_PATCH")"

@@ -1,0 +1,17 @@
+{
+  "Hello World": "Olá Mundo",
+  "Use the right thumbstick to look around.": "Use o analógico direito para olhar em volta.",
+  "Use the left thumbstick to move.": "Use o analógico esquerdo para se mover.",
+  "Pull right trigger to fire your primary weapon.  Now kill this thug.": "Puxe o gatilho direito para disparar sua arma principal. Agora acabe com esse bandido.",
+  "An icon over an enemy's head means he has special information.": "Um ícone sobre a cabeça do inimigo indica que ele tem informação valiosa.",
+  "Walk over to him and press $USE$ to grab him.": "Chegue perto dele e pressione $USE$ para agarrá-lo.",
+  "Now, take him over to the wood chipper.": "Agora, leve o sujeito até o triturador de madeira.",
+  "The icon here means you can perform a special interrogation.  Now, press $USE$.": "O ícone aqui indica um interrogatório especial. Agora, pressione $USE$.",
+  "Press $USE$ to grab anybody as a human shield.": "Pressione $USE$ para agarrar qualquer um como escudo humano.",
+  "Pull $OFFHAND_GRENADE_THROW$ to throw a grenade.": "Pressione $OFFHAND_GRENADE_THROW$ para lançar uma granada.",
+  "Cram him into the chipper, or press $USE$ to remove him, then $RELEASE$ to knock him out.": "Enfie o cara no triturador, ou pressione $USE$ para soltá-lo e depois $RELEASE$ para nocauteá-lo.",
+  "Interrogating thugs without icons regains health for the Punisher.": "Interrogar bandidos sem ícone recupera a vida do Justiceiro.",
+  "Press $USE$ to perform a normal interrogation.": "Pressione $USE$ para fazer um interrogatório comum.",
+  "When standing near a thug, press $QUICK_KILL$ to perform a quick kill.": "Perto de um bandido, pressione $QUICK_KILL$ para uma execução rápida.",
+  "Tutorial is over.  Time for Punishment.": "O tutorial acabou. Hora da Punição."
+}

@@ -173,6 +173,10 @@ static uint32_t g_bound[4];               /* texture handles per unit */
 
 static uint8_t  *g_vu, *g_fu;             /* the two uniform structs */
 static uint32_t  g_vu_size, g_fu_size;
+static uint32_t  g_uoff[NV2A_U_COUNT], g_ustride[NV2A_U_COUNT];
+static int       g_vu_dirty = 1, g_fu_dirty = 1, g_attr_dirty = 1;
+static id<MTLBuffer> g_vu_buf, g_fu_buf, g_attr_buf;
+static uint32_t  g_vu_off, g_fu_off, g_attr_off;
 static float     g_consts[NV2A_VSH_NUM_CONSTS][4];
 static int       g_consts_dirty = 1;
 static id<MTLBuffer> g_consts_buf;        /* where the constants last went */
@@ -180,8 +184,41 @@ static uint32_t  g_consts_off;
 
 static Nv2aMslAttrTable g_attr;
 static float     g_generic[16][4];        /* GL's current attribute values */
-static id<MTLBuffer> g_vbuf;              /* the vertices of the coming draws */
-static uint32_t  g_voff;
+static id<MTLBuffer> g_vbuf, g_ibuf;      /* the vertices / indices of the coming draws */
+static uint32_t  g_voff, g_ioff;
+
+/* Kept vertex/index buffers (for nv2a_gl's persistent vertex cache). */
+#define MTL_MAX_VBUF    4096
+#define MTL_KEPT_BLOCKS 16
+#define MTL_KEPT_BLOCK  (16u << 20)
+typedef struct {
+    id<MTLBuffer> buf;
+    uint8_t      *map;
+    uint32_t      size;
+    struct { uint32_t off, size; } fr[2048];
+    int           nfr;
+} MtlKeptBlock;
+static MtlKeptBlock g_kept[MTL_KEPT_BLOCKS];
+static uint64_t     g_kept_total, g_kept_used;
+
+typedef struct {
+    int      used, stream;
+    int      vblk, iblk;            /* -1 = arena, >=0 = g_kept index */
+    id<MTLBuffer> vbuf, ibuf;
+    uint32_t voff, vsize, ioff, isize;
+    uint64_t serial;
+} MtlVbuf;
+static MtlVbuf  g_vbufs[MTL_MAX_VBUF];
+static uint32_t g_vbuf_hint, g_vb_bound;
+static uint64_t g_frame_serial;
+
+typedef struct { uint32_t blk, off, size; } MtlKeptJunk;
+static MtlKeptJunk *g_kjunk[MTL_FRAMES_IN_FLIGHT];
+static uint32_t     g_kjunk_n[MTL_FRAMES_IN_FLIGHT], g_kjunk_cap[MTL_FRAMES_IN_FLIGHT];
+
+static int g_pso_dirty = 1, g_dss_dirty = 1;
+static __unsafe_unretained id<MTLRenderPipelineState> g_cached_pso;
+static __unsafe_unretained id<MTLDepthStencilState>   g_cached_dss;
 
 static id<MTLBuffer> g_fan;               /* 0,1,2, 0,2,3, ... */
 static uint32_t  g_fan_verts;
@@ -194,8 +231,8 @@ static struct {
     float    bias_u, bias_f;    /* the depth bias set: polygon offset */
     uint32_t stencil_ref;
     MTLScissorRect sc;
-    __unsafe_unretained id<MTLBuffer> vbuf, cbuf;
-    uint32_t voff, coff;
+    __unsafe_unretained id<MTLBuffer> vbuf, cbuf, vubuf, fubuf, abuf;
+    uint32_t voff, coff, vuoff, fuoff, aoff;
     uint32_t tex[4];
     int      valid;
 } E;
@@ -276,6 +313,50 @@ static void enc_end(void)
  * frame that last used this arena slot has finished on the GPU. */
 static double g_ms_gpu_wait;              /* the render thread's, in frame_begin */
 static atomic_llong g_gpu_busy_us;        /* added up by the completion handlers */
+static void kept_free(uint32_t blk, uint32_t off, uint32_t size)
+{
+    MtlKeptBlock *b = &g_kept[blk];
+    int k;
+    size = (size + 63u) & ~63u;
+    g_kept_used -= size;
+    for (k = 0; k < b->nfr; k++) if (b->fr[k].off > off) break;
+    if (k > 0 && b->fr[k - 1].off + b->fr[k - 1].size == off) {
+        b->fr[k - 1].size += size;
+        if (k < b->nfr && b->fr[k - 1].off + b->fr[k - 1].size == b->fr[k].off) {
+            b->fr[k - 1].size += b->fr[k].size;
+            memmove(&b->fr[k], &b->fr[k + 1], (size_t)(b->nfr - k - 1) * sizeof b->fr[0]);
+            b->nfr--;
+        }
+    } else if (k < b->nfr && off + size == b->fr[k].off) {
+        b->fr[k].off = off; b->fr[k].size += size;
+    } else if (b->nfr < (int)(sizeof b->fr / sizeof b->fr[0])) {
+        memmove(&b->fr[k + 1], &b->fr[k], (size_t)(b->nfr - k) * sizeof b->fr[0]);
+        b->fr[k].off = off; b->fr[k].size = size;
+        b->nfr++;
+    }
+}
+
+static void kept_release(int blk, uint32_t off, uint32_t size)
+{
+    int s = g_frame_slot;
+    if (blk < 0 || !size) return;
+    if (g_kjunk_n[s] == g_kjunk_cap[s]) {
+        uint32_t nc = g_kjunk_cap[s] ? g_kjunk_cap[s] * 2 : 256;
+        MtlKeptJunk *p = (MtlKeptJunk *)realloc(g_kjunk[s], nc * sizeof *p);
+        if (!p) return;
+        g_kjunk[s] = p; g_kjunk_cap[s] = nc;
+    }
+    g_kjunk[s][g_kjunk_n[s]++] = (MtlKeptJunk){ (uint32_t)blk, off, size };
+}
+
+static void kept_reap(int slot)
+{
+    uint32_t i;
+    for (i = 0; i < g_kjunk_n[slot]; i++)
+        kept_free(g_kjunk[slot][i].blk, g_kjunk[slot][i].off, g_kjunk[slot][i].size);
+    g_kjunk_n[slot] = 0;
+}
+
 static void frame_begin(void)
 {
     if (g_cb) return;
@@ -284,19 +365,25 @@ static void frame_begin(void)
         dispatch_semaphore_wait(g_inflight, DISPATCH_TIME_FOREVER);
         g_ms_gpu_wait += now_ms() - t0;
         g_frame_slot = (g_frame_slot + 1) % MTL_FRAMES_IN_FLIGHT;
+        g_frame_serial++;
+        kept_reap(g_frame_slot);
         g_arena[g_frame_slot].cur = 0;
         g_arena[g_frame_slot].pos = 0;
         g_arena[g_frame_slot].used = 0;
         g_frame_open = 1;
-        g_consts_dirty = 1;          /* last frame's copy is in another slot */
-        g_vbuf = nil;
+        g_consts_dirty = g_vu_dirty = g_fu_dirty = g_attr_dirty = 1;
+        g_consts_buf = g_vu_buf = g_fu_buf = g_attr_buf = nil;
+        g_vbuf = g_ibuf = nil;
+        g_vb_bound = 0;
     }
-    g_cb = [g_queue commandBuffer];
-    /* How long the GPU took over it, for the log's slow frames. */
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
-        CFTimeInterval s = b.GPUStartTime, e = b.GPUEndTime;
-        if (e > s) atomic_fetch_add(&g_gpu_busy_us, (long long)((e - s) * 1e6));
-    }];
+    @autoreleasepool {
+        g_cb = [g_queue commandBuffer];
+        /* How long the GPU took over it, for the log's slow frames. */
+        [g_cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            CFTimeInterval s = b.GPUStartTime, e = b.GPUEndTime;
+            if (e > s) atomic_fetch_add(&g_gpu_busy_us, (long long)((e - s) * 1e6));
+        }];
+    }
 }
 
 /* Submit what is recorded. At the end of a frame, the arena slot is released
@@ -348,33 +435,35 @@ static int enc_begin(void)
     frame_begin();
 
     clear = g_pending_clear.mask;
-    rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    if (rt->mscol) {
-        /* Multisampled: drawn into its samples, which are kept for the next
-         * pass on it, and resolved into its picture as each pass ends -- so
-         * whatever samples, copies or shows the picture has it as drawn. */
-        rp.colorAttachments[0].texture = rt->mscol;
-        rp.colorAttachments[0].resolveTexture = g_tex[rt->color - 1].tex;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
-    } else {
-        rp.colorAttachments[0].texture = g_tex[rt->color - 1].tex;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    }
-    rp.colorAttachments[0].loadAction = (clear & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.colorAttachments[0].clearColor =
-        MTLClearColorMake(g_pending_clear.rgba[0], g_pending_clear.rgba[1],
-                          g_pending_clear.rgba[2], g_pending_clear.rgba[3]);
-    rp.depthAttachment.texture = rt->mscol ? rt->msds : rt->ds;
-    rp.depthAttachment.loadAction = (clear & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.depthAttachment.storeAction = MTLStoreActionStore;
-    rp.depthAttachment.clearDepth = g_pending_clear.depth;
-    rp.stencilAttachment.texture = rt->mscol ? rt->msds : rt->ds;
-    rp.stencilAttachment.loadAction = (clear & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.stencilAttachment.storeAction = MTLStoreActionStore;
-    rp.stencilAttachment.clearStencil = g_pending_clear.stencil & 0xFFu;
-    g_pending_clear.mask = 0;
+    @autoreleasepool {
+        rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (rt->mscol) {
+            /* Multisampled: drawn into its samples, which are kept for the next
+             * pass on it, and resolved into its picture as each pass ends -- so
+             * whatever samples, copies or shows the picture has it as drawn. */
+            rp.colorAttachments[0].texture = rt->mscol;
+            rp.colorAttachments[0].resolveTexture = g_tex[rt->color - 1].tex;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        } else {
+            rp.colorAttachments[0].texture = g_tex[rt->color - 1].tex;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
+        rp.colorAttachments[0].loadAction = (clear & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.colorAttachments[0].clearColor =
+            MTLClearColorMake(g_pending_clear.rgba[0], g_pending_clear.rgba[1],
+                              g_pending_clear.rgba[2], g_pending_clear.rgba[3]);
+        rp.depthAttachment.texture = rt->mscol ? rt->msds : rt->ds;
+        rp.depthAttachment.loadAction = (clear & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.clearDepth = g_pending_clear.depth;
+        rp.stencilAttachment.texture = rt->mscol ? rt->msds : rt->ds;
+        rp.stencilAttachment.loadAction = (clear & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.clearStencil = g_pending_clear.stencil & 0xFFu;
+        g_pending_clear.mask = 0;
 
-    g_enc = [g_cb renderCommandEncoderWithDescriptor:rp];
+        g_enc = [g_cb renderCommandEncoderWithDescriptor:rp];
+    }
     if (!g_enc) return 0;
     [g_enc setViewport:(MTLViewport){ 0.0, 0.0, (double)rt->pw, (double)rt->ph, 0.0, 1.0 }];
     E.valid = 0;
@@ -719,6 +808,7 @@ static void mtl_target_bind(uint32_t h)
     enc_end();
     g_cur_rt = h;
     g_pending_clear.mask = 0;
+    g_pso_dirty = 1;
 }
 
 static uint32_t mtl_target_texture(uint32_t h)
@@ -834,7 +924,10 @@ static id<MTLFunction> compile_fn(const char *src, NSString *name, const char *w
     NSError *err = nil;
     MTLCompileOptions *o;
     id<MTLLibrary> lib;
-    if (fast < 0) fast = env_on("RECOMP_MTL_FASTMATH");
+    if (fast < 0) {
+        const char *v = getenv("RECOMP_MTL_FASTMATH");
+        fast = !(v && *v == '0');
+    }
     o = [MTLCompileOptions new];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -992,48 +1085,78 @@ static int mtl_prog_uses(uint32_t h, int id)
     return (g_prog[h - 1].uses >> id) & 1;
 }
 
-static void mtl_prog_use(uint32_t h) { if (prog_ok(h)) g_cur_prog = h; }
+static void mtl_prog_use(uint32_t h) { if (prog_ok(h) && g_cur_prog != h) { g_cur_prog = h; g_pso_dirty = 1; } }
 
 /* ---- uniforms -------------------------------------------------------------------------------- */
 
 static void mtl_uniform_f(int id, const float *v, int n)
 {
     const Nv2aUniformDesc *d;
-    uint32_t off, stride;
+    uint32_t off, stride, bytes;
     uint8_t *base;
     int k;
     if (id < 0 || id >= NV2A_U_COUNT || !v || n <= 0) return;
     d = &nv2a_uniform_desc[id];
     if (n > d->count) n = d->count;
     if (id == NV2A_U_C) {
-        memcpy(g_consts, v, (size_t)n * 16);
-        g_consts_dirty = 1;
+        bytes = (uint32_t)n * 16u;
+        if (memcmp(g_consts, v, bytes) != 0) {
+            memcpy(g_consts, v, bytes);
+            g_consts_dirty = 1;
+        }
         return;
     }
-    if (!nv2a_uniform_msl_offset(id, &off, &stride)) return;
+    stride = g_ustride[id];
+    if (!stride) return;
+    off = g_uoff[id];
     base = d->frag ? g_fu : g_vu;
     switch (d->type) {
-    case NV2A_UT_VEC3:     /* packed threes in, sixteen-byte slots out */
-        for (k = 0; k < n; k++) memcpy(base + off + (uint32_t)k * stride, v + 3 * k, 12);
-        break;
-    case NV2A_UT_FLOAT: memcpy(base + off, v, (size_t)n * 4);  break;
-    case NV2A_UT_VEC2:  memcpy(base + off, v, (size_t)n * 8);  break;
-    case NV2A_UT_VEC4:  memcpy(base + off, v, (size_t)n * 16); break;
-    case NV2A_UT_MAT2:  memcpy(base + off, v, (size_t)n * 16); break;  /* two columns of two */
-    default: break;
+    case NV2A_UT_VEC3: {   /* packed threes in, sixteen-byte slots out */
+        int chg = 0;
+        for (k = 0; k < n; k++) {
+            uint8_t *dst = base + off + (uint32_t)k * stride;
+            if (memcmp(dst, v + 3 * k, 12) != 0) { memcpy(dst, v + 3 * k, 12); chg = 1; }
+        }
+        if (chg) { if (d->frag) g_fu_dirty = 1; else g_vu_dirty = 1; }
+        return;
     }
+    case NV2A_UT_FLOAT: bytes = (uint32_t)n * 4u;  break;
+    case NV2A_UT_VEC2:  bytes = (uint32_t)n * 8u;  break;
+    case NV2A_UT_VEC4:  bytes = (uint32_t)n * 16u; break;
+    case NV2A_UT_MAT2:  bytes = (uint32_t)n * 16u; break;  /* two columns of two */
+    default: return;
+    }
+    if (memcmp(base + off, v, bytes) != 0) {
+        memcpy(base + off, v, bytes);
+        if (d->frag) g_fu_dirty = 1; else g_vu_dirty = 1;
+    }
+}
+
+static int mtl_uniform_f_part(int id, int first, const float *v, int n)
+{
+    uint32_t bytes;
+    if (id != NV2A_U_C || !v || first < 0 || n <= 0 || first + n > NV2A_VSH_NUM_CONSTS) return 0;
+    bytes = (uint32_t)n * 16u;
+    if (memcmp(g_consts[first], v, bytes) != 0) {
+        memcpy(g_consts[first], v, bytes);
+        g_consts_dirty = 1;
+    }
+    return 1;
 }
 
 static void mtl_uniform_i(int id, int v)
 {
-    uint32_t off, stride;
     const Nv2aUniformDesc *d;
     int32_t i32 = v;
+    uint8_t *dst;
     if (id < 0 || id >= NV2A_U_COUNT) return;
     d = &nv2a_uniform_desc[id];
-    if (d->type != NV2A_UT_INT) return;          /* sampler units: bound by index */
-    if (!nv2a_uniform_msl_offset(id, &off, &stride)) return;
-    memcpy((d->frag ? g_fu : g_vu) + off, &i32, 4);
+    if (d->type != NV2A_UT_INT || !g_ustride[id]) return;  /* sampler units: bound by index */
+    dst = (d->frag ? g_fu : g_vu) + g_uoff[id];
+    if (memcmp(dst, &i32, 4) != 0) {
+        memcpy(dst, &i32, 4);
+        if (d->frag) g_fu_dirty = 1; else g_vu_dirty = 1;
+    }
 }
 
 static void mtl_texture(int unit, uint32_t tex)
@@ -1043,8 +1166,14 @@ static void mtl_texture(int unit, uint32_t tex)
 
 /* ---- state ------------------------------------------------------------------------------------ */
 
-static void mtl_state(const Nv2aRenderState *rs) { g_rs = *rs; }
-static void mtl_state_invalidate(void) { E.valid = 0; }
+static void mtl_state(const Nv2aRenderState *rs)
+{
+    if (memcmp(&g_rs, rs, sizeof g_rs) != 0) {
+        g_rs = *rs;
+        g_pso_dirty = g_dss_dirty = 1;
+    }
+}
+static void mtl_state_invalidate(void) { E.valid = 0; g_pso_dirty = g_dss_dirty = 1; }
 
 static MTLCompareFunction cmp_of(uint32_t gl)
 {
@@ -1311,33 +1440,184 @@ static id<MTLDepthStencilState> dss_for(void)
 
 /* ---- vertices and draws ----------------------------------------------------------------- */
 
+static void attr_table_set(uint32_t stride_floats, const int attr_at[16], uint32_t const_mask,
+                           const float const_attr[16][4])
+{
+    uint32_t i, mask = 0;
+    int changed = (g_attr.stride != stride_floats);
+    g_attr.stride = stride_floats;
+    g_attr.pad[0] = g_attr.pad[1] = 0;
+    for (i = 0; i < 16; i++) {
+        uint32_t off = 0;
+        if (attr_at[i] >= 0) {
+            mask |= 1u << i;
+            off = (uint32_t)attr_at[i];
+        } else if (const_mask & (1u << i)) {
+            if (memcmp(g_generic[i], const_attr[i], 16) != 0) {
+                memcpy(g_generic[i], const_attr[i], 16);
+                memcpy(g_attr.value[i], const_attr[i], 16);
+                changed = 1;
+            }
+        }
+        if (g_attr.off[i] != off) { g_attr.off[i] = off; changed = 1; }
+    }
+    if (g_attr.mask != mask) { g_attr.mask = mask; changed = 1; }
+    if (changed) g_attr_dirty = 1;
+}
+
+static int kept_alloc(uint32_t size, uint32_t *blk, uint32_t *off)
+{
+    uint32_t i;
+    size = (size + 63u) & ~63u;
+    for (i = 0; i < MTL_KEPT_BLOCKS; i++) {
+        MtlKeptBlock *b = &g_kept[i];
+        int k;
+        if (!b->buf) {
+            uint32_t sz = size > MTL_KEPT_BLOCK ? size : MTL_KEPT_BLOCK;
+            b->buf = [g_dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+            if (!b->buf) return 0;
+            b->map = (uint8_t *)[b->buf contents];
+            b->size = sz;
+            b->nfr = 1; b->fr[0].off = 0; b->fr[0].size = sz;
+            g_kept_total += sz;
+        }
+        for (k = 0; k < b->nfr; k++) {
+            if (b->fr[k].size < size) continue;
+            *blk = i;
+            *off = b->fr[k].off;
+            b->fr[k].off += size;
+            b->fr[k].size -= size;
+            if (!b->fr[k].size) {
+                memmove(&b->fr[k], &b->fr[k + 1], (size_t)(b->nfr - k - 1) * sizeof b->fr[0]);
+                b->nfr--;
+            }
+            g_kept_used += size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int vbuf_ok(uint32_t h) { return h && h <= MTL_MAX_VBUF && g_vbufs[h - 1].used; }
+
+static uint32_t mtl_vbuf_new(int stream)
+{
+    uint32_t i;
+    for (i = 0; i < MTL_MAX_VBUF; i++) {
+        uint32_t k = (g_vbuf_hint + i) % MTL_MAX_VBUF;
+        if (!g_vbufs[k].used) {
+            g_vbufs[k].used = 1; g_vbufs[k].stream = stream;
+            g_vbufs[k].vblk = g_vbufs[k].iblk = -1;
+            g_vbufs[k].vbuf = g_vbufs[k].ibuf = nil;
+            g_vbufs[k].voff = g_vbufs[k].vsize = 0;
+            g_vbufs[k].ioff = g_vbufs[k].isize = 0;
+            g_vbufs[k].serial = 0;
+            g_vbuf_hint = k + 1;
+            return k + 1;
+        }
+    }
+    return 0;
+}
+
+static void mtl_vbuf_free(uint32_t h)
+{
+    MtlVbuf *b;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbufs[h - 1];
+    kept_release(b->vblk, b->voff, b->vsize);
+    kept_release(b->iblk, b->ioff, b->isize);
+    b->vbuf = b->ibuf = nil;
+    b->vblk = b->iblk = -1;
+    b->vsize = b->isize = 0;
+    b->used = 0;
+    if (g_vb_bound == h) { g_vb_bound = 0; g_vbuf = g_ibuf = nil; }
+}
+
+static uint8_t *vbuf_place(MtlVbuf *b, uint32_t n, int *blk, id<MTLBuffer> __strong *buf, uint32_t *off)
+{
+    if (b->stream) {
+        void *p = arena_alloc(n, buf, off);
+        *blk = -1;
+        return (uint8_t *)p;
+    } else {
+        uint32_t bi = 0;
+        if (!kept_alloc(n, &bi, off)) {
+            static int said;
+            if (!said++) fprintf(stderr, "  [MTL] out of room for kept geometry (%.0f MB held)\n",
+                                 (double)g_kept_total / 1048576.0);
+            *blk = -1; *buf = nil;
+            return NULL;
+        }
+        *blk = (int)bi;
+        *buf = g_kept[bi].buf;
+        return g_kept[bi].map + *off;
+    }
+}
+
+static void mtl_vbuf_fill(uint32_t h, const float *v, uint32_t vbytes, const void *idx, uint32_t ibytes)
+{
+    MtlVbuf *b;
+    uint8_t *dst;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbufs[h - 1];
+    frame_begin();
+    if (b->stream && b->serial != g_frame_serial) {
+        b->vbuf = b->ibuf = nil;
+        b->vblk = b->iblk = -1;
+        b->vsize = b->isize = 0;
+        b->serial = g_frame_serial;
+    }
+    if (v) {
+        kept_release(b->vblk, b->voff, b->vsize);
+        b->vblk = -1; b->vbuf = nil;
+        b->vsize = vbytes + 16;
+        dst = vbuf_place(b, b->vsize, &b->vblk, &b->vbuf, &b->voff);
+        if (dst) { if (vbytes) memcpy(dst, v, vbytes); }
+        else b->vsize = 0;
+    }
+    if (idx && ibytes) {
+        kept_release(b->iblk, b->ioff, b->isize);
+        b->iblk = -1; b->ibuf = nil;
+        b->isize = ibytes;
+        dst = vbuf_place(b, ibytes, &b->iblk, &b->ibuf, &b->ioff);
+        if (dst) memcpy(dst, idx, ibytes);
+        else b->isize = 0;
+    }
+}
+
+static void mtl_vbuf_bind(uint32_t h, uint32_t stride_floats, const int attr_at[16],
+                          uint32_t const_mask, const float const_attr[16][4])
+{
+    MtlVbuf *b;
+    g_vbuf = g_ibuf = nil;
+    g_vb_bound = 0;
+    if (!vbuf_ok(h)) return;
+    b = &g_vbufs[h - 1];
+    if (b->stream && b->serial != g_frame_serial) return;
+    if (!b->vbuf) return;
+    g_vbuf = b->vbuf; g_voff = b->voff;
+    g_ibuf = b->ibuf; g_ioff = b->ioff;
+    g_vb_bound = h;
+    attr_table_set(stride_floats, attr_at, const_mask, const_attr);
+}
+
 static void mtl_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
                          const int attr_at[16], uint32_t const_mask,
                          const float const_attr[16][4])
 {
-    uint32_t i, bytes = nverts * stride_floats * (uint32_t)sizeof(float);
+    uint32_t bytes = nverts * stride_floats * (uint32_t)sizeof(float);
     void *dst;
     id<MTLBuffer> b = nil;
     uint32_t off = 0;
 
     frame_begin();
     dst = arena_alloc(bytes ? bytes : 16, &b, &off);
-    if (!dst) { g_vbuf = nil; return; }
+    if (!dst) { g_vbuf = g_ibuf = nil; g_vb_bound = 0; return; }
     if (bytes) memcpy(dst, v, bytes);
     g_vbuf = b; g_voff = off;
-
-    g_attr.stride = stride_floats;
-    g_attr.mask = 0;
-    for (i = 0; i < 16; i++) {
-        if (attr_at[i] >= 0) {
-            g_attr.mask |= 1u << i;
-            g_attr.off[i] = (uint32_t)attr_at[i];
-        } else {
-            g_attr.off[i] = 0;
-            if (const_mask & (1u << i)) memcpy(g_generic[i], const_attr[i], 16);
-        }
-        memcpy(g_attr.value[i], g_generic[i], 16);
-    }
+    g_ibuf = nil; g_ioff = 0;
+    g_vb_bound = 0;
+    attr_table_set(stride_floats, attr_at, const_mask, const_attr);
 }
 
 static void fan_indices(uint32_t nverts)
@@ -1367,10 +1647,18 @@ static int encode_state(void)
     if (force_clamp == -2) { const char *v = getenv("RECOMP_GL_DEPTHCLAMP");
                              force_clamp = v ? atoi(v) : -1; }
 
-    pso = pso_for(g_cur_prog);
+    if (g_pso_dirty || !g_cached_pso) {
+        g_cached_pso = pso_for(g_cur_prog);
+        g_pso_dirty = 0;
+    }
+    pso = g_cached_pso;
     if (!pso) return 0;
     if (!E.valid || E.pso != pso) { [g_enc setRenderPipelineState:pso]; E.pso = pso; }
-    dss = dss_for();
+    if (g_dss_dirty || !g_cached_dss) {
+        g_cached_dss = dss_for();
+        g_dss_dirty = 0;
+    }
+    dss = g_cached_dss;
     if (!E.valid || E.dss != dss) { [g_enc setDepthStencilState:dss]; E.dss = dss; }
     /* The reference whether or not this draw tests the stencil. A pass
      * starts with a reference of 0, and a draw without the test, the first
@@ -1449,9 +1737,42 @@ static int encode_state(void)
         [g_enc setVertexBuffer:g_consts_buf offset:g_consts_off atIndex:NV2A_MSL_BUF_CONSTS];
         E.cbuf = g_consts_buf; E.coff = g_consts_off;
     }
-    [g_enc setVertexBytes:g_vu length:g_vu_size atIndex:NV2A_MSL_BUF_VU];
-    [g_enc setVertexBytes:&g_attr length:sizeof g_attr atIndex:NV2A_MSL_BUF_ATTRS];
-    [g_enc setFragmentBytes:g_fu length:g_fu_size atIndex:NV2A_MSL_BUF_FU];
+    if (g_vu_dirty || !g_vu_buf) {
+        id<MTLBuffer> b = nil; uint32_t off = 0;
+        void *dst = arena_alloc(g_vu_size, &b, &off);
+        if (!dst) return 0;
+        memcpy(dst, g_vu, g_vu_size);
+        g_vu_buf = b; g_vu_off = off;
+        g_vu_dirty = 0;
+    }
+    if (!E.valid || E.vubuf != g_vu_buf || E.vuoff != g_vu_off) {
+        [g_enc setVertexBuffer:g_vu_buf offset:g_vu_off atIndex:NV2A_MSL_BUF_VU];
+        E.vubuf = g_vu_buf; E.vuoff = g_vu_off;
+    }
+    if (g_attr_dirty || !g_attr_buf) {
+        id<MTLBuffer> b = nil; uint32_t off = 0;
+        void *dst = arena_alloc((uint32_t)sizeof g_attr, &b, &off);
+        if (!dst) return 0;
+        memcpy(dst, &g_attr, sizeof g_attr);
+        g_attr_buf = b; g_attr_off = off;
+        g_attr_dirty = 0;
+    }
+    if (!E.valid || E.abuf != g_attr_buf || E.aoff != g_attr_off) {
+        [g_enc setVertexBuffer:g_attr_buf offset:g_attr_off atIndex:NV2A_MSL_BUF_ATTRS];
+        E.abuf = g_attr_buf; E.aoff = g_attr_off;
+    }
+    if (g_fu_dirty || !g_fu_buf) {
+        id<MTLBuffer> b = nil; uint32_t off = 0;
+        void *dst = arena_alloc(g_fu_size, &b, &off);
+        if (!dst) return 0;
+        memcpy(dst, g_fu, g_fu_size);
+        g_fu_buf = b; g_fu_off = off;
+        g_fu_dirty = 0;
+    }
+    if (!E.valid || E.fubuf != g_fu_buf || E.fuoff != g_fu_off) {
+        [g_enc setFragmentBuffer:g_fu_buf offset:g_fu_off atIndex:NV2A_MSL_BUF_FU];
+        E.fubuf = g_fu_buf; E.fuoff = g_fu_off;
+    }
 
     for (u = 0; u < 4; u++) {
         uint32_t t = g_bound[u];
@@ -1471,9 +1792,11 @@ static void mtl_draw(int prim, uint32_t count)
 {
     MTLPrimitiveType pt;
     if (!count || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
-    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408
-        && !env_on("RECOMP_GL_NOCULL"))
-        return;                                       /* front and back culled */
+    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
+        static int nocull = -1;
+        if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
+        if (!nocull) return;                                       /* front and back culled */
+    }
     if (!enc_begin()) return;
     if (!encode_state()) return;
     switch (prim) {
@@ -1503,6 +1826,72 @@ static void mtl_draw(int prim, uint32_t count)
     default:                   pt = MTLPrimitiveTypeTriangle; break;
     }
     [g_enc drawPrimitives:pt vertexStart:0 vertexCount:count];
+    g_n_draws++;
+}
+
+static void mtl_draw_indexed(int prim, uint32_t count, int idx32)
+{
+    MTLPrimitiveType pt;
+    if (!count || !g_ibuf || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
+    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
+        static int nocull = -1;
+        if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
+        if (!nocull) return;
+    }
+    if (!enc_begin()) return;
+    if (!encode_state()) return;
+    switch (prim) {
+    case NV2A_PRIM_POINTS:         pt = MTLPrimitiveTypePoint; break;
+    case NV2A_PRIM_LINES:          pt = MTLPrimitiveTypeLine; break;
+    case NV2A_PRIM_LINE_STRIP:     pt = MTLPrimitiveTypeLineStrip; break;
+    case NV2A_PRIM_TRIANGLE_STRIP: pt = MTLPrimitiveTypeTriangleStrip; break;
+    case NV2A_PRIM_LINE_LOOP: {
+        id<MTLBuffer> b = nil; uint32_t off = 0, i;
+        uint32_t *ix = (uint32_t *)arena_alloc((count + 1) * 4, &b, &off);
+        const uint8_t *src = (const uint8_t *)[g_ibuf contents] + g_ioff;
+        if (!ix) return;
+        if (idx32) {
+            const uint32_t *s32 = (const uint32_t *)src;
+            memcpy(ix, s32, (size_t)count * 4);
+            ix[count] = s32[0];
+        } else {
+            const uint16_t *s16 = (const uint16_t *)src;
+            for (i = 0; i < count; i++) ix[i] = s16[i];
+            ix[count] = s16[0];
+        }
+        [g_enc drawIndexedPrimitives:MTLPrimitiveTypeLineStrip indexCount:count + 1
+                           indexType:MTLIndexTypeUInt32 indexBuffer:b indexBufferOffset:off];
+        g_n_draws++;
+        return;
+    }
+    case NV2A_PRIM_TRIANGLE_FAN: {
+        id<MTLBuffer> b = nil; uint32_t off = 0, i;
+        uint32_t *ix;
+        const uint8_t *src = (const uint8_t *)[g_ibuf contents] + g_ioff;
+        if (count < 3) return;
+        ix = (uint32_t *)arena_alloc((count - 2) * 3 * 4, &b, &off);
+        if (!ix) return;
+        if (idx32) {
+            const uint32_t *s32 = (const uint32_t *)src;
+            for (i = 0; i + 2 < count; i++) {
+                ix[i * 3] = s32[0]; ix[i * 3 + 1] = s32[i + 1]; ix[i * 3 + 2] = s32[i + 2];
+            }
+        } else {
+            const uint16_t *s16 = (const uint16_t *)src;
+            for (i = 0; i + 2 < count; i++) {
+                ix[i * 3] = s16[0]; ix[i * 3 + 1] = s16[i + 1]; ix[i * 3 + 2] = s16[i + 2];
+            }
+        }
+        [g_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(count - 2) * 3
+                           indexType:MTLIndexTypeUInt32 indexBuffer:b indexBufferOffset:off];
+        g_n_draws++;
+        return;
+    }
+    default:                       pt = MTLPrimitiveTypeTriangle; break;
+    }
+    [g_enc drawIndexedPrimitives:pt indexCount:count
+                       indexType:idx32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                     indexBuffer:g_ibuf indexBufferOffset:g_ioff];
     g_n_draws++;
 }
 
@@ -1786,7 +2175,8 @@ static void present_one(CAMetalLayer *layer, uint64_t *seen)
         if (s->wide) { fw = s->aspect > 1.0 ? s->aspect : 16.0 / 9.0; fh = 1.0; }
         if (vw * fh > vh * fw) dw = vh * fw / fh; else dh = vw * fh / fw;
         rp.colorAttachments[0].texture = dt;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].loadAction = (dw >= vw - 0.5 && dh >= vh - 0.5)
+                                          ? MTLLoadActionDontCare : MTLLoadActionClear;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         e = [cb renderCommandEncoderWithDescriptor:rp];
@@ -1904,14 +2294,16 @@ static void mtl_present(uint32_t h, uint32_t pw, uint32_t ph)
             if (slot != g_shown_new && slot != g_shown_busy) break;
         pthread_mutex_unlock(&g_shown_mu);
         if (g_presenter == 1 && slot < 3 && shown_fit(slot, rt->pw, rt->ph)) {
-            id<MTLBlitCommandEncoder> b;
-            frame_begin();
-            b = [g_cb blitCommandEncoder];
-            [b copyFromTexture:g_tex[rt->color - 1].tex sourceSlice:0 sourceLevel:0
-                  sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(rt->pw, rt->ph, 1)
-                     toTexture:g_shown[slot].tex destinationSlice:0 destinationLevel:0
-             destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [b endEncoding];
+            @autoreleasepool {
+                id<MTLBlitCommandEncoder> b;
+                frame_begin();
+                b = [g_cb blitCommandEncoder];
+                [b copyFromTexture:g_tex[rt->color - 1].tex sourceSlice:0 sourceLevel:0
+                      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(rt->pw, rt->ph, 1)
+                         toTexture:g_shown[slot].tex destinationSlice:0 destinationLevel:0
+                 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [b endEncoding];
+            }
             g_shown[slot].w = rt->pw;
             g_shown[slot].h = rt->ph;
             g_shown[slot].wide = nv2a_wide_scene();
@@ -1966,8 +2358,16 @@ static int mtl_init(void)
     g_vu = (uint8_t *)calloc(1, g_vu_size);
     g_fu = (uint8_t *)calloc(1, g_fu_size);
     if (!g_vu || !g_fu) return 0;
+    for (i = 0; i < NV2A_U_COUNT; i++) {
+        uint32_t off = 0, stride = 0;
+        if (nv2a_uniform_msl_offset(i, &off, &stride)) {
+            g_uoff[i] = off;
+            g_ustride[i] = stride;
+        }
+    }
     for (i = 0; i < 16; i++) { g_generic[i][0] = g_generic[i][1] = g_generic[i][2] = 0.0f;
-                               g_generic[i][3] = 1.0f; }
+                               g_generic[i][3] = 1.0f;
+                               memcpy(g_attr.value[i], g_generic[i], 16); }
     fprintf(stderr, "  [MTL] %s; uniforms %u + %u bytes a draw, constants 3 KB when "
             "they change; %d frames in flight\n",
             [[g_dev name] UTF8String], g_vu_size, g_fu_size, MTL_FRAMES_IN_FLIGHT);
@@ -2264,8 +2664,8 @@ static const Nv2aGfx g_metal = {
     mtl_uniform_f, mtl_uniform_i,
     mtl_texture, mtl_state, mtl_state_invalidate,
     mtl_vertices, mtl_draw, mtl_clear, mtl_present, mtl_report,
-    NULL, NULL, NULL, NULL, NULL,       /* kept vertex buffers: not here */
-    NULL,                               /* uniform_f_part */
+    mtl_vbuf_new, mtl_vbuf_free, mtl_vbuf_fill, mtl_vbuf_bind, mtl_draw_indexed,
+    mtl_uniform_f_part,
     mtl_pipeline_ms,
     mtl_cache_open, NULL,       /* builds on a thread of its own */
     mtl_target_smaa,

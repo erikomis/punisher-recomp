@@ -34,16 +34,25 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
 #define NV2A_HASH_WIDE 1
+#define NV2A_HASH_X86  1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define NV2A_HASH_WIDE 1
+#define NV2A_HASH_NEON 1
 #endif
 
 #if defined(NV2A_HASH_WIDE)
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(NV2A_HASH_X86)
 #include <emmintrin.h>
 #if (defined(__GNUC__) || defined(__clang__)) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32))
 #define NV2A_HASH_AVX2 1
 #include <immintrin.h>
+#endif
+#elif defined(NV2A_HASH_NEON)
+#include <arm_neon.h>
+#include <string.h>
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -101,6 +110,7 @@ static inline uint64_t nv2a_hash_end(const uint64_t lane[8], size_t n)
     return h;
 }
 
+#if defined(NV2A_HASH_X86)
 /* With SSE2, two lanes to a register, four registers. A step's 16 bytes
  * into a register's two lanes: */
 static inline __m128i nv2a_hash_step(__m128i acc, const uint8_t *p, const uint64_t *k)
@@ -220,6 +230,65 @@ static inline uint64_t nv2a_hash_wide(const void *data, size_t n, uint64_t seed)
 #endif
     return nv2a_hash_sse2(data, n, seed);
 }
+
+#elif defined(NV2A_HASH_NEON)
+/* The same 8-lane XXH3-style hash on ARM64 NEON (Apple Silicon & Android):
+ * two 64-bit lanes per 128-bit register, four registers, bit-for-bit identical
+ * to the SSE2/AVX2 implementation above. */
+static inline uint64x2_t nv2a_hash_step_neon(uint64x2_t acc, const uint8_t *p,
+                                             const uint64_t *k)
+{
+    uint64_t d0, d1;
+    uint64x2_t d, dk, prod, sw;
+    memcpy(&d0, p, 8);
+    memcpy(&d1, p + 8, 8);
+    d    = vcombine_u64(vcreate_u64(d0), vcreate_u64(d1));
+    dk   = veorq_u64(d, vld1q_u64(k));
+    prod = vmull_u32(vmovn_u64(dk), vshrn_n_u64(dk, 32));
+    sw   = vextq_u64(d, d, 1);
+    return vaddq_u64(acc, vaddq_u64(prod, sw));
+}
+
+static inline uint64x2_t nv2a_hash_scramble_neon(uint64x2_t acc, const uint64_t *k)
+{
+    const uint32x2_t mul = vdup_n_u32(NV2A_HASH_MUL);
+    uint64x2_t a  = veorq_u64(veorq_u64(acc, vshrq_n_u64(acc, 47)), vld1q_u64(k));
+    uint64x2_t lo = vmull_u32(vmovn_u64(a), mul);
+    uint64x2_t hi = vmull_u32(vshrn_n_u64(a, 32), mul);
+    return vaddq_u64(lo, vshlq_n_u64(hi, 32));
+}
+
+#define NV2A_HASH_STEP_NEON(p, k) do { \
+        a0 = nv2a_hash_step_neon(a0, (p), (k));          \
+        a1 = nv2a_hash_step_neon(a1, (p) + 16, (k) + 2); \
+        a2 = nv2a_hash_step_neon(a2, (p) + 32, (k) + 4); \
+        a3 = nv2a_hash_step_neon(a3, (p) + 48, (k) + 6); \
+    } while (0)
+
+static inline uint64_t nv2a_hash_wide(const void *data, size_t n, uint64_t seed)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    const uint64_t *k = nv2a_hash_key, *ks = k + NV2A_HASH_SCRAMBLE;
+    const size_t block = (size_t)NV2A_HASH_STEP * NV2A_HASH_STEPS;
+    size_t blocks = (n - 1) / block, steps = (n - 1) % block / NV2A_HASH_STEP, b, s;
+    uint64x2_t a0 = vdupq_n_u64(seed), a1 = a0, a2 = a0, a3 = a0;
+    uint64_t lane[8];
+    for (b = 0; b < blocks; b++, p += block) {
+        for (s = 0; s < NV2A_HASH_STEPS; s++)
+            NV2A_HASH_STEP_NEON(p + s * NV2A_HASH_STEP, k + s);
+        a0 = nv2a_hash_scramble_neon(a0, ks);     a1 = nv2a_hash_scramble_neon(a1, ks + 2);
+        a2 = nv2a_hash_scramble_neon(a2, ks + 4); a3 = nv2a_hash_scramble_neon(a3, ks + 6);
+    }
+    for (s = 0; s < steps; s++)
+        NV2A_HASH_STEP_NEON(p + s * NV2A_HASH_STEP, k + s);
+    NV2A_HASH_STEP_NEON((const uint8_t *)data + n - NV2A_HASH_STEP, k + NV2A_HASH_LAST);
+    vst1q_u64(lane + 0, a0);
+    vst1q_u64(lane + 2, a1);
+    vst1q_u64(lane + 4, a2);
+    vst1q_u64(lane + 6, a3);
+    return nv2a_hash_end(lane, n);
+}
+#endif
 
 #endif /* NV2A_HASH_WIDE */
 

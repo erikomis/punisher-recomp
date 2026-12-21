@@ -33,6 +33,7 @@ void xbox_InputSdlEvent(const SDL_Event *ev);
 void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
+int  punisher_quit_held(void);       /* Start+Back held 2 s */
 
 static SDL_Window   *s_win;
 static CAMetalLayer *s_layer;
@@ -63,6 +64,8 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
+/* Default 4x MSAA on Mac (with 16x AF) for maximum visual quality;
+ * users can lower via PUNISHER_MSAA=2 or 1. */
 int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
@@ -196,6 +199,10 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        if (punisher_quit_held()) {
+            quit = 1;
+            break;
+        }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
         do {

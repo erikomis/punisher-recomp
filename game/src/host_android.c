@@ -36,6 +36,11 @@ void xbox_InputSdlEvent(const SDL_Event *ev);
 void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
+int  punisher_quit_held(void);       /* Start+Back held 2 s */
+
+/* SDL_AndroidSendMessage command (SDL's user range starts at 0x8000);
+ * PunisherActivity.COMMAND_QUIT is the same number. */
+#define PUNISHER_ANDROID_QUIT 0x8001
 
 static SDL_Window   *s_win;
 static volatile int  s_visible = 1;
@@ -67,6 +72,8 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
+/* Default 4x MSAA at 720p on Android (with 16x AF) for maximum visual
+ * quality at 60 FPS; users can select 1 or 2 via env.txt (PUNISHER_MSAA). */
 int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
@@ -85,10 +92,8 @@ static void *log_thread(void *arg)
     ssize_t n;
 
     while ((n = read(fd, buf, sizeof buf)) > 0) {
-        if (s_logfile) {
+        if (s_logfile)
             fwrite(buf, 1, (size_t)n, s_logfile);
-            fflush(s_logfile);
-        }
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == '\n' || used == sizeof line - 1) {
                 line[used] = 0;
@@ -218,6 +223,10 @@ void punisher_android_paths(void)
     snprintf(hdd, sizeof hdd, "%s/hdd", dir);
     mkdir(hdd, 0755);
     set_default_path("PUNISHER_HDD_DIR", hdd, NULL);
+    /* Create data/ with the app's own UID so adb-pushed overlay mods (e.g.
+     * PT-BR tables.vpp) are always readable under Android FUSE storage. */
+    snprintf(hdd, sizeof hdd, "%s/data", dir);
+    mkdir(hdd, 0755);
     /* The renderer keeps its shader and pipeline caches under
      * <JSRF_SAVE_DIR>/shaders (the front-end's name for it). */
     set_default_path("JSRF_SAVE_DIR", dir, NULL);
@@ -273,6 +282,10 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        if (punisher_quit_held()) {
+            quit = 1;
+            break;
+        }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
         do {
@@ -301,6 +314,12 @@ int punisher_host_window_main(int (*guest_main)(void))
             }
         } while (SDL_PollEvent(&ev));
     }
-    /* Leaving ends the process: lifted code cannot be stopped mid-flight. */
+    /* Leaving ends the process: lifted code cannot be stopped mid-flight.
+     * Close the activity first (PunisherActivity.onUnhandledMessage), so the
+     * game leaves the screen and the recents list instead of the system
+     * finding a dead process behind a live task; give the UI thread a
+     * moment to do it. */
+    if (quit && SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0) == 0)
+        SDL_Delay(300);
     exit(done ? s_guest_rc : 0);
 }

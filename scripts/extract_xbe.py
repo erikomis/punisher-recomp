@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Pull default.xbe and the file list out of an original-Xbox disc image (XISO).
 
-Usage: extract_xbe.py <disc.iso | disc folder> <out_dir> [--expect-title <hex title id>]
+Usage: extract_xbe.py <disc.iso | disc folder> <out_dir>
+                      [--expect-title <hex title id>] [--extract-all]
 
 Writes <out_dir>/default.xbe (the executable the recompiler lifts) and
 <out_dir>/disc_filelist.txt (size and path of every file on the disc). The
-game's data is NOT extracted: at run time the game reads it straight from the
-ISO through the toolkit's xiso_vfs (PUNISHER_ISO).
+game's data is NOT extracted by default: at run time the game reads it straight
+from the ISO through the toolkit's xiso_vfs (PUNISHER_ISO).
+
+--extract-all also copies every file on the disc into <out_dir>, in its
+directory layout. Windows needs this: the toolkit's xiso_vfs is POSIX-only, so
+the game reads the disc data from these files instead of the ISO.
 
 An XDVDFS image keeps its volume descriptor at 0x10000 of the game
 partition; each directory is a binary tree of entries (left, right, start
@@ -103,18 +108,30 @@ def from_folder(folder, outdir):
 def main():
     args = sys.argv[1:]
     expect = None
-    if len(args) == 4 and args[2] == "--expect-title":
-        expect = int(args[3], 16)
-        args = args[:2]
-    if len(args) != 2:
+    extract_all = False
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--expect-title":
+            if i + 1 >= len(args):
+                sys.exit("--expect-title needs a hex title id")
+            expect = int(args[i + 1], 16)
+            i += 2
+        elif args[i] == "--extract-all":
+            extract_all = True
+            i += 1
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) != 2:
         sys.exit(__doc__)
-    iso, outdir = args
+    iso, outdir = pos
     os.makedirs(outdir, exist_ok=True)
     if os.path.isdir(iso):
         count, length = from_folder(iso, outdir)
         print(f"{count} files in the folder; copied default.xbe ({length} bytes)")
     else:
-        extract_image(iso, outdir)
+        extract_image(iso, outdir, extract_all)
     if expect is not None:
         tid = xbe_title_id(os.path.join(outdir, "default.xbe"))
         if tid != expect:
@@ -123,7 +140,7 @@ def main():
             sys.exit(3)
 
 
-def extract_image(iso, outdir):
+def extract_image(iso, outdir, extract_all=False):
     with open(iso, "rb") as f:
         base, hdr = find_partition(f)
         if hdr is None:
@@ -142,7 +159,26 @@ def extract_image(iso, outdir):
         f.seek(base + start * SECTOR)
         with open(os.path.join(outdir, "default.xbe"), "wb") as o:
             o.write(f.read(length))
-    print(f"{len(files)} files on the disc; wrote default.xbe ({length} bytes)")
+        if extract_all:
+            root = os.path.realpath(outdir)
+            for p, start, length in files:
+                dest = os.path.join(outdir, *p.lstrip("/").split("/"))
+                if os.path.commonpath([root, os.path.realpath(dest)]) != root:
+                    sys.exit(f"refusing path outside {outdir}: {p}")
+                parent = os.path.dirname(dest)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                f.seek(base + start * SECTOR)
+                left = length
+                with open(dest, "wb") as o:
+                    while left:
+                        chunk = f.read(min(left, 1 << 20))
+                        if not chunk:
+                            sys.exit(f"unexpected end of image in {p}")
+                        o.write(chunk)
+                        left -= len(chunk)
+    extra = "; extracted all files" if extract_all else ""
+    print(f"{len(files)} files on the disc; wrote default.xbe ({length} bytes){extra}")
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
-int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 2); }
+int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
 int nv_window_pref_widescreen(void);

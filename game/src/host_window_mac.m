@@ -64,9 +64,9 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
-/* Default 2x on Mac: 4x at 1920x1440 doubles GPU memory bandwidth; users can
- * still opt in via PUNISHER_MSAA=4 (or the launcher setting). */
-int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 2); }
+/* Default 4x MSAA on Mac (with 16x AF) for maximum visual quality;
+ * users can lower via PUNISHER_MSAA=2 or 1. */
+int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
 int nv_window_pref_widescreen(void);

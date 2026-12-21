@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""
+Build the PT-BR adaptive translation mod for The Punisher (Xbox, USA).
+
+Reads /data/tables.vpp directly from the user's own ISO (never ships original
+game files), applies adaptive Brazilian Portuguese translations from
+mods/pt-br/*.json, and writes the overlay archive to mods/pt-br/data/tables.vpp.
+
+Usage:
+  python3 scripts/build_ptbr_mod.py --iso "/path/to/Punisher, The (USA).iso"
+"""
+import argparse
+import json
+import os
+import re
+import struct
+import sys
+
+VPP_MAGIC = 0x51890ACE
+
+# Characters confirmed present in the retail Xbox VF2 fonts (Latin-1 subset used
+# by En/Gr/Fr/Sp/It in strings.tbl). Any tilde/uppercase cedilla not in the
+# original glyph atlas is safely folded so no missing-glyph boxes appear.
+SAFE_FOLD = str.maketrans({
+    "ã": "a", "Ã": "A",
+    "õ": "o", "Õ": "O",
+    "Ç": "C",
+    "Â": "A",
+    "Ô": "O",
+})
+
+
+def extract_from_iso(iso_path, target_path):
+    target_lower = target_path.lower()
+    with open(iso_path, "rb") as f:
+        part_off = None
+        for off in (0, 0x18300000, 0xFD90000, 0x2080000):
+            f.seek(off + 32 * 2048)
+            if f.read(20) == b"MICROSOFT*XBOX*MEDIA":
+                part_off = off
+                break
+        if part_off is None:
+            raise RuntimeError(f"XDVDFS partition not found in {iso_path}")
+        f.seek(part_off + 32 * 2048 + 20)
+        root_sec, root_sz = struct.unpack("<II", f.read(8))
+
+        def walk_dir(sec, sz, prefix=""):
+            f.seek(part_off + sec * 2048)
+            data = f.read(sz)
+            stack = [0]
+            while stack:
+                pos = stack.pop()
+                if pos >= len(data):
+                    continue
+                l, r, esec, esz, attr, nlen = struct.unpack_from("<HHIIBB", data, pos)
+                name = data[pos + 14 : pos + 14 + nlen].decode("latin1")
+                full = f"{prefix}/{name}"
+                if r:
+                    stack.append(r * 4)
+                if l:
+                    stack.append(l * 4)
+                if attr & 0x10:
+                    res = walk_dir(esec, esz, full)
+                    if res is not None:
+                        return res
+                elif full.lower() == target_lower:
+                    f.seek(part_off + esec * 2048)
+                    return f.read(esz)
+            return None
+
+        blob = walk_dir(root_sec, root_sz)
+        if blob is None:
+            raise RuntimeError(f"{target_path} not found inside {iso_path}")
+        return blob
+
+
+def unpack_vpp_v3(blob):
+    magic, ver, nfiles, total_sz, align = struct.unpack_from("<5I", blob, 0)
+    if magic != VPP_MAGIC or ver != 3:
+        raise RuntimeError(f"Unsupported VPP header: magic=0x{magic:08X} ver={ver}")
+    header = bytearray(blob[:0x800])
+    dir_end = 0x800 + nfiles * 32
+    data_off = ((dir_end + align - 1) // align) * align
+    entries = []
+    for i in range(nfiles):
+        e = blob[0x800 + i * 32 : 0x800 + (i + 1) * 32]
+        name_raw = e[:24]
+        name = name_raw.split(b"\x00", 1)[0].decode("latin1")
+        sz, sz2 = struct.unpack_from("<II", e, 24)
+        payload = blob[data_off : data_off + sz]
+        entries.append([name_raw, name, payload])
+        data_off = ((data_off + sz + align - 1) // align) * align
+    return header, align, entries
+
+
+def pack_vpp_v3(header, align, entries):
+    nfiles = len(entries)
+    dir_buf = bytearray()
+    data_buf = bytearray()
+    for name_raw, _name, payload in entries:
+        sz = len(payload)
+        dir_buf += name_raw[:24].ljust(24, b"\x00")
+        dir_buf += struct.pack("<II", sz, sz)
+        data_buf += payload
+        pad = (-len(data_buf)) % align
+        if pad:
+            data_buf += b"\x00" * pad
+
+    dir_pad = (-(0x800 + len(dir_buf))) % align
+    if dir_pad:
+        dir_buf += b"\x00" * dir_pad
+
+    total_sz = 0x800 + len(dir_buf) + len(data_buf)
+    struct.pack_into("<5I", header, 0, VPP_MAGIC, 3, nfiles, total_sz, align)
+    return bytes(header) + bytes(dir_buf) + bytes(data_buf)
+
+
+def apply_strings_tbl(raw_bytes, translations, fold_unsupported=True):
+    text = raw_bytes.decode("latin1")
+    replaced = 0
+
+    def repl(match):
+        nonlocal replaced
+        prefix, idx, en_prefix, old_val, quote = match.groups()
+        if idx in translations:
+            new_val = translations[idx]
+            if fold_unsupported:
+                new_val = new_val.translate(SAFE_FOLD)
+            replaced += 1
+            return f'{prefix}{idx}{en_prefix}{new_val}{quote}'
+        return match.group(0)
+
+    pattern = re.compile(r'^(#)(\d+)(\r?\nEn:\s*")(.*)(")', re.M)
+    out_text = pattern.sub(repl, text)
+    return out_text.encode("latin1", errors="replace"), replaced
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build PT-BR translation mod tables.vpp")
+    ap.add_argument("--iso", required=True, help="Path to The Punisher (USA) Xbox ISO")
+    ap.add_argument("--translations", default="mods/pt-br/strings_ptbr.json")
+    ap.add_argument("--out", default="mods/pt-br/data/tables.vpp")
+    ap.add_argument("--keep-tildes", action="store_true",
+                    help="Keep raw ã/õ/Ç bytes without folding to VF2-verified glyphs")
+    args = ap.parse_args()
+
+    with open(args.translations, "r", encoding="utf-8") as f:
+        tr = json.load(f)
+
+    vpp_bytes = extract_from_iso(args.iso, "/data/tables.vpp")
+    header, align, entries = unpack_vpp_v3(vpp_bytes)
+
+    total_replaced = 0
+    for item in entries:
+        if item[1].lower() == "strings.tbl":
+            item[2], n = apply_strings_tbl(item[2], tr, not args.keep_tildes)
+            total_replaced += n
+
+    out_bytes = pack_vpp_v3(header, align, entries)
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, "wb") as f:
+        f.write(out_bytes)
+    print(f"[PT-BR] Wrote {args.out} ({len(out_bytes)} bytes, {total_replaced} strings translated)")
+
+
+if __name__ == "__main__":
+    main()

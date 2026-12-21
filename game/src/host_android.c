@@ -72,9 +72,9 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
-/* Default 2x MSAA at 720p on Android: clean anti-aliasing with low GPU load;
- * users can select 1 or 4 via env.txt (PUNISHER_MSAA=1/2/4). */
-int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 2); }
+/* Default 4x MSAA at 720p on Android (with 16x AF) for maximum visual
+ * quality at 60 FPS; users can select 1 or 2 via env.txt (PUNISHER_MSAA). */
+int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 4); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
 int nv_window_pref_widescreen(void);

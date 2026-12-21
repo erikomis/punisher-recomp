@@ -115,7 +115,7 @@ def pack_vpp_v3(header, align, entries):
     return bytes(header) + bytes(dir_buf) + bytes(data_buf)
 
 
-def apply_strings_tbl(raw_bytes, translations, fold_unsupported=True):
+def apply_strings_tbl(raw_bytes, translations, fold_unsupported=False):
     """Replace only En: lines of every translated #N block in strings.tbl."""
     text = raw_bytes.decode("latin1")
     lines = text.splitlines(keepends=True)
@@ -151,7 +151,7 @@ def apply_strings_tbl(raw_bytes, translations, fold_unsupported=True):
     return "".join(out).encode("latin1", errors="replace"), replaced
 
 
-def apply_en_map_tbl(raw_bytes, translations, fold_unsupported=True):
+def apply_en_map_tbl(raw_bytes, translations, fold_unsupported=False):
     """Replace only En: "..." lines whose English string matches translations."""
     text = raw_bytes.decode("latin1")
     lines = text.splitlines(keepends=True)
@@ -181,8 +181,8 @@ def main():
                     help="Also install to <dir>/data/tables.vpp (e.g. game_files)")
     ap.add_argument("--push-android", action="store_true",
                     help="Push built tables.vpp to a connected Android device via adb")
-    ap.add_argument("--keep-tildes", action="store_true",
-                    help="Keep raw ã/õ/Ç bytes without folding to VF2-verified glyphs")
+    ap.add_argument("--fold-tildes", action="store_true",
+                    help="Fold ã/õ/Ç/Â/Ô to ASCII (not needed for retail Xbox VF2 fonts)")
     args = ap.parse_args()
 
     vpp_bytes = extract_from_iso(args.iso, "/data/tables.vpp")
@@ -205,7 +205,7 @@ def main():
             if os.path.exists(p):
                 with open(p, "r", encoding="utf-8") as f:
                     tr = json.load(f)
-                item[2], n = apply_strings_tbl(item[2], tr, not args.keep_tildes)
+                item[2], n = apply_strings_tbl(item[2], tr, args.fold_tildes)
                 total_replaced += n
                 print(f"  [PT-BR] {item[1]:24s}: {n:4d} strings")
         elif low in en_tables:
@@ -213,7 +213,7 @@ def main():
             if os.path.exists(p):
                 with open(p, "r", encoding="utf-8") as f:
                     tr = json.load(f)
-                item[2], n = apply_en_map_tbl(item[2], tr, not args.keep_tildes)
+                item[2], n = apply_en_map_tbl(item[2], tr, args.fold_tildes)
                 total_replaced += n
                 print(f"  [PT-BR] {item[1]:24s}: {n:4d} strings")
         if low == "strings.tbl" or low in en_tables:

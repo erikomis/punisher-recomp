@@ -876,13 +876,7 @@ static int enc_begin(void)
     }
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     ca.loadOp = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-#if defined(__ANDROID__)
-    /* On mobile TBDR GPUs, resolve MSAA samples in tile memory without
-     * spilling the multisampled attachment out to DRAM. */
-    ca.storeOp = rt->mscol ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-#else
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-#endif
     memcpy(ca.clearValue.color.float32, g_pending_clear.rgba, sizeof g_pending_clear.rgba);
     da.imageView = rt->dsv;
     da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -3736,7 +3730,19 @@ static _Alignas(64) int           g_q_pad_ __attribute__((unused));
 static void q_flush(void);
 static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_q_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_q_done_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_q_done_cv = PTHREAD_COND_INITIALIZER;
+static atomic_int      g_q_waiting;
 static uint64_t        g_q_syncs, g_q_stalls;
+
+static void q_signal_done(void)
+{
+    if (atomic_load_explicit(&g_q_waiting, memory_order_seq_cst)) {
+        pthread_mutex_lock(&g_q_done_mu);
+        pthread_cond_broadcast(&g_q_done_cv);
+        pthread_mutex_unlock(&g_q_done_mu);
+    }
+}
 
 static void q_pause(int n)
 {
@@ -3807,12 +3813,24 @@ static void q_send(void)
 static uint32_t q_sync(QSync *sy)
 {
     QSync **slot = (QSync **)q_put(Q_SYNC, sizeof sy);
-    int spins = 0;
+    int spins;
     atomic_store(&sy->done, 0);
     *slot = sy;
     q_flush();
     g_q_syncs++;
-    while (!atomic_load_explicit(&sy->done, memory_order_acquire)) q_pause(spins++);
+    for (spins = 0; spins < 64 && !atomic_load_explicit(&sy->done, memory_order_acquire); spins++) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+    if (!atomic_load_explicit(&sy->done, memory_order_acquire)) {
+        pthread_mutex_lock(&g_q_done_mu);
+        atomic_fetch_add_explicit(&g_q_waiting, 1, memory_order_seq_cst);
+        while (!atomic_load_explicit(&sy->done, memory_order_seq_cst))
+            pthread_cond_wait(&g_q_done_cv, &g_q_done_mu);
+        atomic_fetch_sub_explicit(&g_q_waiting, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&g_q_done_mu);
+    }
     return sy->ret;
 }
 
@@ -3836,7 +3854,8 @@ static void q_do_sync(QSync *y)
     case S_VBUF_FILL:   vk_vbuf_fill(y->a, (const float *)y->p, y->b, y->q, y->c); break;
     default: break;
     }
-    atomic_store_explicit(&y->done, 1, memory_order_release);
+    atomic_store_explicit(&y->done, 1, memory_order_seq_cst);
+    q_signal_done();
 }
 
 typedef struct { uint32_t nverts, stride, const_mask; int attr_at[16]; float const_attr[16][4]; } QVerts;
@@ -3906,7 +3925,8 @@ static void *q_main(void *arg)
             }
             case Q_PRESENT:
                 vk_present(a[0], a[1], a[2]);
-                atomic_fetch_add_explicit(&g_q_presented, 1, memory_order_release);
+                atomic_fetch_add_explicit(&g_q_presented, 1, memory_order_seq_cst);
+                q_signal_done();
                 break;
             case Q_VBUF_FREE:   vk_vbuf_free(a[0]); break;
             case Q_VBUF_FILL:
@@ -4104,12 +4124,25 @@ static void mt_clear(unsigned mask, const float rgba[4], float depth, uint32_t s
 static void mt_present(uint32_t h, uint32_t pw, uint32_t ph)
 {
     uint32_t *a = (uint32_t *)q_put(Q_PRESENT, 12);
-    int spins = 0;
+    int spins;
     a[0] = h; a[1] = pw; a[2] = ph;
     q_flush();
     g_q_presents++;
     /* Not more than a frame ahead of what has been drawn. */
-    while (g_q_presents - atomic_load_explicit(&g_q_presented, memory_order_acquire) > 1) q_pause(spins++);
+    for (spins = 0; spins < 64
+         && g_q_presents - atomic_load_explicit(&g_q_presented, memory_order_acquire) > 1; spins++) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+    if (g_q_presents - atomic_load_explicit(&g_q_presented, memory_order_acquire) > 1) {
+        pthread_mutex_lock(&g_q_done_mu);
+        atomic_fetch_add_explicit(&g_q_waiting, 1, memory_order_seq_cst);
+        while (g_q_presents - atomic_load_explicit(&g_q_presented, memory_order_seq_cst) > 1)
+            pthread_cond_wait(&g_q_done_cv, &g_q_done_mu);
+        atomic_fetch_sub_explicit(&g_q_waiting, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&g_q_done_mu);
+    }
 }
 static void mt_report(void) { QSync y; memset(&y, 0, sizeof y); y.what = S_REPORT; q_sync(&y); }
 static uint32_t mt_vbuf_new(int stream)

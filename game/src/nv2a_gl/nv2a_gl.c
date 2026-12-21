@@ -3211,21 +3211,32 @@ uint32_t nv2a_seed_building_id(void) { return g_seed_building; }
 
 static int ff_program_for_current(void)
 {
+    static Nv2aVshFixed last_f;
+    static uint32_t last_psh, last_hash;
+    static int last_slot = -1;
     Nv2aVshFixed f;
-    uint32_t hash, prog;
+    uint32_t psh_h, hash, prog;
     char *vsrc, *fsrc;
     int slot, msl = (G->lang == NV2A_LANG_MSL);
 
     ff_describe(&f);
     psh_sync_textures();
+    psh_h = psh_hash();
+    if (last_slot >= 0 && last_slot < PROG_CACHE
+        && g_pcache[last_slot].used && g_pcache[last_slot].hash == last_hash
+        && psh_h == last_psh && memcmp(&f, &last_f, sizeof f) == 0)
+        return last_slot;
     /* A namespace of its own: hashing the descriptor alone could collide with
      * a translated program's microcode hash, and the two are not
      * interchangeable. */
     hash = 0xF1EDF1EDu;   /* a namespace of its own */
     hash = hash * 16777619u + fnv(&f, sizeof f);
-    hash = hash * 16777619u + psh_hash();
+    hash = hash * 16777619u + psh_h;
     { int hit = pcache_find(hash);
-      if (hit >= 0) return hit; }
+      if (hit >= 0) {
+          last_f = f; last_psh = psh_h; last_hash = hash; last_slot = hit;
+          return hit;
+      } }
     slot = pcache_alloc(hash);
 
     vsrc = (char *)malloc(96 * 1024);
@@ -11860,13 +11871,13 @@ static void imm_draw(void)
           fflush(stderr);
       }
       if (k < nk) kinds[k].n++;
-      if (mono_now() >= next) {
+      if (g_frame_clock >= next) {
           if (next > 0.0) {
               fprintf(stderr, "[IMM] so far:");
               for (k = 0; k < nk; k++) fprintf(stderr, " kind %d %lu;", k, kinds[k].n);
               fprintf(stderr, "\n");
           }
-          next = mono_now() + 30.0;
+          next = g_frame_clock + 30.0;
       } }
     g_imm_drawing = 1;
     /* RECOMP_GL_STENCILVIS=1 (a probe): a batch drawn under a stencil test

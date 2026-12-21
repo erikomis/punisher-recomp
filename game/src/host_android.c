@@ -72,9 +72,9 @@ static int env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 int nv_window_pref_msaa(void);
-/* Default 1x on mobile: 4x MSAA on Android tilers multiplies DRAM bandwidth
- * and heat; users can still opt in via env.txt (PUNISHER_MSAA=2 or 4). */
-int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 1); }
+/* Default 2x MSAA at 720p on Android: clean anti-aliasing with low GPU load;
+ * users can select 1 or 4 via env.txt (PUNISHER_MSAA=1/2/4). */
+int nv_window_pref_msaa(void) { return env_int("PUNISHER_MSAA", 2); }
 int nv_window_pref_smaa(void);
 int nv_window_pref_smaa(void) { return env_int("PUNISHER_SMAA", 0); }
 int nv_window_pref_widescreen(void);
@@ -92,10 +92,8 @@ static void *log_thread(void *arg)
     ssize_t n;
 
     while ((n = read(fd, buf, sizeof buf)) > 0) {
-        if (s_logfile) {
+        if (s_logfile)
             fwrite(buf, 1, (size_t)n, s_logfile);
-            fflush(s_logfile);
-        }
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == '\n' || used == sizeof line - 1) {
                 line[used] = 0;

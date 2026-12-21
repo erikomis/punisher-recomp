@@ -135,32 +135,72 @@ def apply_strings_tbl(raw_bytes, translations, fold_unsupported=True):
     return out_text.encode("latin1", errors="replace"), replaced
 
 
+def apply_en_map_tbl(raw_bytes, translations, fold_unsupported=True):
+    text = raw_bytes.decode("latin1")
+    replaced = 0
+
+    def repl(match):
+        nonlocal replaced
+        en_prefix, old_val, quote = match.groups()
+        if old_val in translations:
+            new_val = translations[old_val]
+            if fold_unsupported:
+                new_val = new_val.translate(SAFE_FOLD)
+            replaced += 1
+            return f'{en_prefix}{new_val}{quote}'
+        return match.group(0)
+
+    pattern = re.compile(r'(En:\s*")([^"]*)(")')
+    out_text = pattern.sub(repl, text)
+    return out_text.encode("latin1", errors="replace"), replaced
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build PT-BR translation mod tables.vpp")
     ap.add_argument("--iso", required=True, help="Path to The Punisher (USA) Xbox ISO")
-    ap.add_argument("--translations", default="mods/pt-br/strings_ptbr.json")
+    ap.add_argument("--mod-dir", default="mods/pt-br")
     ap.add_argument("--out", default="mods/pt-br/data/tables.vpp")
     ap.add_argument("--keep-tildes", action="store_true",
                     help="Keep raw ã/õ/Ç bytes without folding to VF2-verified glyphs")
     args = ap.parse_args()
 
-    with open(args.translations, "r", encoding="utf-8") as f:
-        tr = json.load(f)
-
     vpp_bytes = extract_from_iso(args.iso, "/data/tables.vpp")
     header, align, entries = unpack_vpp_v3(vpp_bytes)
 
+    en_tables = {
+        "crime_punishment.tbl": "crime_punishment_ptbr.json",
+        "hints.tbl": "hints_ptbr.json",
+        "levels.tbl": "levels_ptbr.json",
+        "env_kills.tbl": "env_kills_ptbr.json",
+        "extras.tbl": "extras_ptbr.json",
+        "inter_voice.tbl": "inter_voice_ptbr.json",
+    }
+
     total_replaced = 0
     for item in entries:
-        if item[1].lower() == "strings.tbl":
-            item[2], n = apply_strings_tbl(item[2], tr, not args.keep_tildes)
-            total_replaced += n
+        low = item[1].lower()
+        if low == "strings.tbl":
+            p = os.path.join(args.mod_dir, "strings_ptbr.json")
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    tr = json.load(f)
+                item[2], n = apply_strings_tbl(item[2], tr, not args.keep_tildes)
+                total_replaced += n
+                print(f"  [PT-BR] {item[1]:24s}: {n:4d} strings")
+        elif low in en_tables:
+            p = os.path.join(args.mod_dir, en_tables[low])
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    tr = json.load(f)
+                item[2], n = apply_en_map_tbl(item[2], tr, not args.keep_tildes)
+                total_replaced += n
+                print(f"  [PT-BR] {item[1]:24s}: {n:4d} strings")
 
     out_bytes = pack_vpp_v3(header, align, entries)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "wb") as f:
         f.write(out_bytes)
-    print(f"[PT-BR] Wrote {args.out} ({len(out_bytes)} bytes, {total_replaced} strings translated)")
+    print(f"[PT-BR] Wrote {args.out} ({len(out_bytes)} bytes, {total_replaced} total strings translated)")
 
 
 if __name__ == "__main__":

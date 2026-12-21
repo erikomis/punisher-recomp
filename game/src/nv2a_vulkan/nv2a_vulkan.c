@@ -684,9 +684,11 @@ static void frame_begin(void)
         vkResetFences(g_dev, 1, &f->fence);
         vkResetCommandPool(g_dev, f->pool, 0);
         f->cb_used = 0;
-        for (i = 0; i < f->ntpool; i++) vkResetDescriptorPool(g_dev, f->tpool[i], 0);
-        f->tpool_cur = 0;
-        memset(g_tsmap, 0, sizeof g_tsmap);
+        if (!g_has_push_desc) {
+            for (i = 0; i < f->ntpool; i++) vkResetDescriptorPool(g_dev, f->tpool[i], 0);
+            f->tpool_cur = 0;
+            memset(g_tsmap, 0, sizeof g_tsmap);
+        }
         junk_collect(f);
         f->cur = 0; f->pos = 0; f->used = 0;
         g_frame_open = 1;
@@ -1135,7 +1137,7 @@ static void vk_tex_free(uint32_t hnd)
     for (u = 0; u < 4; u++) if (g_bound[u] == hnd) g_bound[u] = 0;
     /* Its handle may be given out again this frame: clear only cached sets
      * that referenced this handle rather than wiping the entire map. */
-    {
+    if (!g_has_push_desc) {
         uint32_t i;
         for (i = 0; i < NVK_TEXSET_MAP; i++) {
             if (!g_tsmap[i].set) continue;
@@ -2341,9 +2343,11 @@ static void attr_table_set(uint32_t stride_floats, const int attr_at[16], uint32
             g_attr.off[i] = (uint32_t)attr_at[i];
         } else {
             g_attr.off[i] = 0;
-            if (const_mask & (1u << i)) memcpy(g_generic[i], const_attr[i], 16);
+            if (const_mask & (1u << i)) {
+                memcpy(g_generic[i], const_attr[i], 16);
+                memcpy(g_attr.value[i], const_attr[i], 16);
+            }
         }
-        memcpy(g_attr.value[i], g_generic[i], 16);
     }
 }
 
@@ -3544,7 +3548,8 @@ static int vk_init(void)
     g_fu = (uint8_t *)calloc(1, g_fu_size); g_fu_sent = (uint8_t *)calloc(1, g_fu_size);
     if (!g_vu || !g_fu || !g_vu_sent || !g_fu_sent) return 0;
     for (i = 0; i < 16; i++) { g_generic[i][0] = g_generic[i][1] = g_generic[i][2] = 0.0f;
-                               g_generic[i][3] = 1.0f; }
+                               g_generic[i][3] = 1.0f;
+                               memcpy(g_attr.value[i], g_generic[i], 16); }
     g_timing = env_on("RECOMP_VK_TIMING");
     for (i = 0; i < NV2A_U_COUNT; i++)
         g_uok[i] = (uint8_t)nv2a_uniform_msl_offset(i, &g_uoff[i], &g_ustride[i]);
@@ -3935,6 +3940,8 @@ static int      g_mt_tex_set[4];
 static uint32_t g_mt_prog;
 static Nv2aRenderState g_mt_rs;
 static int      g_mt_rs_set;
+static float    g_mt_c[NV2A_VSH_NUM_CONSTS][4];
+static uint8_t  g_mt_c_set[NV2A_VSH_NUM_CONSTS];
 
 static uint32_t mt_target_new(uint32_t pw, uint32_t ph)
 { QSync y; memset(&y, 0, sizeof y); y.what = S_TARGET_NEW; y.a = pw; y.b = ph; return q_sync(&y); }
@@ -3990,7 +3997,15 @@ static void mt_uniform_f(int id, const float *v, int n)
     d = &nv2a_uniform_desc[id];
     if (n > d->count) n = d->count;
     per = d->type == NV2A_UT_FLOAT ? 4u : d->type == NV2A_UT_VEC2 ? 8u : d->type == NV2A_UT_VEC3 ? 12u : 16u;
-    if (id != NV2A_U_C) {
+    if (id == NV2A_U_C) {
+        int i, same = 1;
+        for (i = 0; i < n; i++) {
+            if (!g_mt_c_set[i] || memcmp(g_mt_c[i], v + i * 4, 16) != 0) { same = 0; break; }
+        }
+        if (same) return;
+        memcpy(g_mt_c, v, 16 * (size_t)n);
+        memset(g_mt_c_set, 1, (size_t)n);
+    } else {
         /* The front half sends a program's uniforms again whenever the
          * program changes, as OpenGL needs; here there is one set for all of
          * them, so what was sent last time need not cross to the thread. */
@@ -4011,9 +4026,19 @@ static void mt_uniform_f(int id, const float *v, int n)
 static int mt_uniform_f_part(int id, int first, const float *v, int n)
 {
     uint32_t *a;
+    int i, same = 1;
     if (id != NV2A_U_C || !v || first < 0 || n <= 0) return 0;
     if (first >= NV2A_VSH_NUM_CONSTS) return 1;
     if (first + n > NV2A_VSH_NUM_CONSTS) n = NV2A_VSH_NUM_CONSTS - first;
+    for (i = 0; i < n; i++) {
+        if (!g_mt_c_set[first + i] || memcmp(g_mt_c[first + i], v + i * 4, 16) != 0) {
+            same = 0;
+            break;
+        }
+    }
+    if (same) return 1;
+    memcpy(g_mt_c[first], v, 16 * (size_t)n);
+    memset(g_mt_c_set + first, 1, (size_t)n);
     a = (uint32_t *)q_put(Q_UNIFORM_PART, 8 + 16u * (uint32_t)n);
     a[0] = (uint32_t)first; a[1] = (uint32_t)n;
     memcpy(a + 2, v, 16 * (size_t)n);
@@ -4063,7 +4088,7 @@ static void mt_vertices(const float *v, uint32_t nverts, uint32_t stride_floats,
     q = (QVerts *)q_put(Q_VERTICES, (uint32_t)sizeof *q + bytes);
     q->nverts = nverts; q->stride = stride_floats; q->const_mask = const_mask;
     memcpy(q->attr_at, attr_at, sizeof q->attr_at);
-    memcpy(q->const_attr, const_attr, sizeof q->const_attr);
+    if (const_mask) memcpy(q->const_attr, const_attr, sizeof q->const_attr);
     if (bytes) memcpy(q + 1, v, bytes);
     q_send();
 }
@@ -4108,10 +4133,11 @@ static void mt_vbuf_fill(uint32_t h, const float *v, uint32_t vbytes, const void
 static void mt_vbuf_bind(uint32_t h, uint32_t stride_floats, const int attr_at[16], uint32_t const_mask,
                          const float const_attr[16][4])
 {
-    QBind *b = (QBind *)q_put(Q_VBUF_BIND, sizeof *b);
+    uint32_t sz = const_mask ? (uint32_t)sizeof(QBind) : (uint32_t)offsetof(QBind, const_attr);
+    QBind *b = (QBind *)q_put(Q_VBUF_BIND, sz);
     b->vb = h; b->stride = stride_floats; b->const_mask = const_mask;
     memcpy(b->attr_at, attr_at, sizeof b->attr_at);
-    memcpy(b->const_attr, const_attr, sizeof b->const_attr);
+    if (const_mask) memcpy(b->const_attr, const_attr, sizeof b->const_attr);
     q_send();
 }
 static void mt_draw_indexed(int prim, uint32_t count, int idx32)

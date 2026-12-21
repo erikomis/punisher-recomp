@@ -1443,25 +1443,26 @@ static id<MTLDepthStencilState> dss_for(void)
 static void attr_table_set(uint32_t stride_floats, const int attr_at[16], uint32_t const_mask,
                            const float const_attr[16][4])
 {
-    Nv2aMslAttrTable next;
-    uint32_t i;
-    next.stride = stride_floats;
-    next.mask = 0;
-    next.pad[0] = next.pad[1] = 0;
+    uint32_t i, mask = 0;
+    int changed = (g_attr.stride != stride_floats);
+    g_attr.stride = stride_floats;
+    g_attr.pad[0] = g_attr.pad[1] = 0;
     for (i = 0; i < 16; i++) {
+        uint32_t off = 0;
         if (attr_at[i] >= 0) {
-            next.mask |= 1u << i;
-            next.off[i] = (uint32_t)attr_at[i];
-        } else {
-            next.off[i] = 0;
-            if (const_mask & (1u << i)) memcpy(g_generic[i], const_attr[i], 16);
+            mask |= 1u << i;
+            off = (uint32_t)attr_at[i];
+        } else if (const_mask & (1u << i)) {
+            if (memcmp(g_generic[i], const_attr[i], 16) != 0) {
+                memcpy(g_generic[i], const_attr[i], 16);
+                memcpy(g_attr.value[i], const_attr[i], 16);
+                changed = 1;
+            }
         }
-        memcpy(next.value[i], g_generic[i], 16);
+        if (g_attr.off[i] != off) { g_attr.off[i] = off; changed = 1; }
     }
-    if (memcmp(&g_attr, &next, sizeof g_attr) != 0) {
-        g_attr = next;
-        g_attr_dirty = 1;
-    }
+    if (g_attr.mask != mask) { g_attr.mask = mask; changed = 1; }
+    if (changed) g_attr_dirty = 1;
 }
 
 static int kept_alloc(uint32_t size, uint32_t *blk, uint32_t *off)
@@ -1791,9 +1792,11 @@ static void mtl_draw(int prim, uint32_t count)
 {
     MTLPrimitiveType pt;
     if (!count || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
-    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408
-        && !env_on("RECOMP_GL_NOCULL"))
-        return;                                       /* front and back culled */
+    if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
+        static int nocull = -1;
+        if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
+        if (!nocull) return;                                       /* front and back culled */
+    }
     if (!enc_begin()) return;
     if (!encode_state()) return;
     switch (prim) {
@@ -2363,7 +2366,8 @@ static int mtl_init(void)
         }
     }
     for (i = 0; i < 16; i++) { g_generic[i][0] = g_generic[i][1] = g_generic[i][2] = 0.0f;
-                               g_generic[i][3] = 1.0f; }
+                               g_generic[i][3] = 1.0f;
+                               memcpy(g_attr.value[i], g_generic[i], 16); }
     fprintf(stderr, "  [MTL] %s; uniforms %u + %u bytes a draw, constants 3 KB when "
             "they change; %d frames in flight\n",
             [[g_dev name] UTF8String], g_vu_size, g_fu_size, MTL_FRAMES_IN_FLIGHT);

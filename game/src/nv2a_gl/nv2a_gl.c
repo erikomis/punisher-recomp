@@ -3983,6 +3983,9 @@ static void tcache_drop(uint32_t k)
 static void tcache_sweep(void)
 {
     uint32_t k;
+    /* Check freed contiguous allocations every 16 frames (~4 Hz) rather than
+     * scanning all 4,096 slots on every flip. */
+    if ((S.frames & 15u) != 0) return;
     for (k = 0; k < TEX_CACHE; k++)
         if (g_tcache[k].tex && g_tcache[k].serial
          && contig_serial(g_tcache[k].va) != g_tcache[k].serial)
@@ -12072,6 +12075,25 @@ void nv2a_gl_method(uint32_t method, uint32_t param)
         if (method == M_ARRAY_ELEMENT32) {
             split_batch_if_state_moved();
             if (S.idx_count < MAX_INDICES) S.idx[S.idx_count++] = param;
+            return;
+        }
+        if (method == M_INLINE_ARRAY) {
+            split_batch_if_state_moved();
+            if (S.inline_count < MAX_INLINE) S.inline_buf[S.inline_count++] = param;
+            return;
+        }
+        if (method == M_DRAW_ARRAYS) {
+            static int last_only = -1;
+            uint32_t first = param & 0xFFFFFFu;
+            uint32_t count = ((param >> 24) & 0xFFu) + 1u;
+            uint32_t q;
+            split_batch_if_state_moved();
+            if (last_only < 0) last_only = getenv("RECOMP_GL_DRAWARRAYS_LAST") ? 1 : 0;
+            if (last_only) S.idx_count = 0;
+            for (q = 0; q < count && S.idx_count < MAX_INDICES; q++)
+                S.idx[S.idx_count++] = first + q;
+            S.draw_first = first;
+            S.draw_count = 0;
             return;
         }
         if (method == M_SET_BEGIN_END) { gl_begin_end(param); return; }

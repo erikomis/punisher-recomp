@@ -120,6 +120,13 @@ if(ANDROID)
     unset(_types)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_gen_dir}/recomp_types.h")
     list(APPEND RECOMP_GEN_OPTIONS "-DRECOMP_GENERATED_CODE=" "-include" "${_regs_types}")
+    # The NDK turns on -fstack-protector-strong for everything: a canary
+    # stored and checked in every lifted function with a local array (about
+    # 2,200 of them). The lifted code keeps the guest's stack in guest
+    # memory, not in host locals, so there is nothing for it to guard; it
+    # is only work on every call, and on a tablet work is heat. (As
+    # RE4Wii-Android does for its lifted code.)
+    list(APPEND RECOMP_GEN_OPTIONS "-fno-stack-protector")
     # The hand-written overrides include recomp_types.h too.
     set_source_files_properties(src/recomp_manual.c PROPERTIES
         COMPILE_OPTIONS "-include;${_regs_types}")

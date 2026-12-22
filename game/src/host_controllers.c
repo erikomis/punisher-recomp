@@ -39,6 +39,15 @@
 #include <string.h>
 #include <SDL.h>
 
+/* Every call here that reads SDL's device list -- SDL_NumJoysticks, a device
+ * index, opening by index -- holds SDL's joystick lock, as the input layer
+ * (xinput_device.c) does on the USB thread. With sdl2-compat (what Homebrew's
+ * "sdl2" is now: SDL2 over SDL3) SDL_NumJoysticks frees the cached list and
+ * fetches a new one on every call, so two threads in it at once free the
+ * same list twice: "pointer being freed was not allocated", an abort a
+ * minute or so into some runs, from the event loop's Start+Back check racing
+ * the USB thread's pad poll. */
+
 static const char *pad_kind(SDL_GameController *c)
 {
 #if SDL_VERSION_ATLEAST(2, 0, 12)
@@ -99,7 +108,9 @@ void punisher_controllers_init(void)
         if (n > 0)
             fprintf(stderr, "[PAD] %s: %d mappings\n", path, n);
     }
+    SDL_LockJoysticks();
     n = SDL_NumJoysticks();
+    SDL_UnlockJoysticks();
     fprintf(stderr, "[PAD] %d controller(s) at start%s\n", n < 0 ? 0 : n,
             n > 0 ? "" : "; keyboard is the pad until one is connected");
 }
@@ -115,20 +126,25 @@ int punisher_touch_quit_chord(void);     /* host_touch.c: BACK and START down */
 static int quit_chord_down(void)
 {
     const Uint8 *k = SDL_GetKeyboardState(NULL);
-    int i, n = SDL_NumJoysticks();
+    int i, n, held = 0;
 
     if (k && (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER])
           && k[SDL_SCANCODE_BACKSPACE])
         return 1;
-    for (i = 0; i < n; i++) {
+    SDL_LockJoysticks();
+    n = SDL_NumJoysticks();
+    for (i = 0; i < n && !held; i++) {
         SDL_GameController *c;
         if (!SDL_IsGameController(i))
             continue;
         c = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(i));
         if (c && SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START)
               && SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK))
-            return 1;
+            held = 1;
     }
+    SDL_UnlockJoysticks();
+    if (held)
+        return 1;
 #if defined(__ANDROID__)
     if (punisher_touch_quit_chord())
         return 1;
@@ -162,7 +178,23 @@ int punisher_quit_held(void)
     return 1;
 }
 
+static void controllers_event_locked(const SDL_Event *ev);
+
 void punisher_controllers_event(const SDL_Event *ev)
+{
+    switch (ev->type) {
+    case SDL_CONTROLLERDEVICEADDED: case SDL_CONTROLLERDEVICEREMOVED:
+    case SDL_JOYDEVICEADDED:
+        SDL_LockJoysticks();
+        controllers_event_locked(ev);
+        SDL_UnlockJoysticks();
+        break;
+    default:
+        break;
+    }
+}
+
+static void controllers_event_locked(const SDL_Event *ev)
 {
     if (ev->type == SDL_CONTROLLERDEVICEADDED) {
         SDL_GameController *c = SDL_GameControllerOpen(ev->cdevice.which);

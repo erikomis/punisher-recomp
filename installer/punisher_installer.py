@@ -132,7 +132,7 @@ def create_mac_app_bundle(app_path, bundle_name, bundle_id, exec_script):
   <key>CFBundleName</key><string>{bundle_name}</string>
   <key>CFBundleDisplayName</key><string>{bundle_name}</string>
   <key>CFBundleIdentifier</key><string>{bundle_id}</string>
-  <key>CFBundleVersion</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>0.3.0</string>
   <key>CFBundleExecutable</key><string>launcher</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>

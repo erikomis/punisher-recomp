@@ -23,6 +23,9 @@
 #   - the options in <data>/settings.ini (key=value lines, the launcher's
 #     Settings tab writes them). A variable already set in the environment
 #     wins over the file;
+#   - the language (settings.ini language=en|pt-br): Brazilian Portuguese is
+#     an overlay built from the disc into <data>/cache/pt-br (menus, text
+#     tables, subtitles and tutorials), laid under the mods;
 #   - mods: every folder in <data>/mods is one mod, its files laid out like
 #     the disc (a mod's media/foo.xbr replaces the disc's media/foo.xbr).
 #     They are linked over the disc in <data>/cache/gamedir; when two mods
@@ -57,6 +60,11 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$MODE" ] || { echo "usage: $0 --prepare|--play --game <disc.iso | folder>"; exit 2; }
+# A full path, since the setup changes folder before it reads the copy again.
+case "$GAME" in
+    ""|/*) ;;
+    *) [ -e "$GAME" ] && GAME="$(cd "$(dirname "$GAME")" && pwd)/$(basename "$GAME")" ;;
+esac
 
 DATA="${RECOMPLAUNCHER_DATA:-$HOME/Library/Application Support/punisher-recomp}"
 mkdir -p "$DATA/logs" "$DATA/hdd" "$DATA/cache" "$DATA/mods"
@@ -133,6 +141,8 @@ apply_settings() {
             aniso) case "$v" in 1|2|4|8|16) setenv_default RECOMP_GL_ANISO "$v" ;; esac ;;
             widescreen) case "$v" in 0|1) setenv_default RECOMP_WIDESCREEN "$v" ;; esac ;;
             mute) case "$v" in 0|1) setenv_default RECOMP_MUTE "$v" ;; esac ;;
+            language) case "$v" in en|EN) setenv_default PUNISHER_LANG en ;;
+                                   pt-br|pt-BR|ptbr|pt) setenv_default PUNISHER_LANG pt-br ;; esac ;;
         esac
     done < "$f"
     # Big Picture mode starts full screen unless the player chose otherwise.
@@ -179,9 +189,43 @@ link_tree() {         # link_tree <from> <into>: mirror folders, link files
         ln -sfn "$from/$rel" "$into/$rel"
     done
 }
+# ── Brazilian Portuguese: built from the player's own disc ──────────────
+# scripts/build_ptbr_mod.py reads the text tables and the level archives
+# from the disc, puts the translations in mods/pt-br/*.json into them and
+# writes the changed files to <data>/cache/pt-br, laid out like the disc.
+# Built again when the translations, the builder or the copy change.
+PTBR="$DATA/cache/pt-br"
+ptbr_want() {
+    { cat "$ROOT/scripts/build_ptbr_mod.py" "$ROOT"/mods/pt-br/*.json 2>/dev/null
+      echo "$GAME"; ls -lnd "$GAME" 2>/dev/null | awk '{ print $5 }'; } | shasum | cut -c1-40
+}
+ptbr_build() {      # ptbr_build: 0 when the overlay is there and current
+    local want; want="$(ptbr_want)"
+    [ "$(cat "$PTBR/.punisher-ptbr" 2>/dev/null)" = "$want" ] && [ -f "$PTBR/data/tables.vpp" ] && return 0
+    command -v python3 >/dev/null 2>&1 || return 1
+    rm -rf "$PTBR" "$PTBR.new"
+    if python3 "$ROOT/scripts/build_ptbr_mod.py" --iso "$GAME" --mod-dir "$ROOT/mods/pt-br" \
+            --out "$PTBR.new/data/tables.vpp" >> "$DATA/logs/pt-br.log" 2>&1 \
+       && [ -f "$PTBR.new/data/tables.vpp" ]; then
+        mv "$PTBR.new" "$PTBR" && echo "$want" > "$PTBR/.punisher-ptbr"
+        return 0
+    fi
+    rm -rf "$PTBR.new"
+    return 1
+}
+lang_overlay() {    # the language overlay to lay under the mods, if any
+    [ "${PUNISHER_LANG:-en}" = pt-br ] || return 0
+    if ptbr_build; then
+        echo "$PTBR"
+    else
+        echo "[LANG] couldn't build the Portuguese text (logs/pt-br.log says why): playing in English" >&2
+    fi
+}
+
 game_dir_with_mods() {    # game_dir_with_mods <base dir> <copy whole base?>
     local base="$1" whole="$2" mods over="$DATA/cache/gamedir" m n=0
-    mods="$(mod_list)"
+    # The language first, so that a mod with the same file wins over it.
+    mods="$({ lang_overlay; mod_list; } | sed '/^$/d')"
     if [ -z "$mods" ]; then rm -rf "$over"; echo "$base"; return; fi
     rm -rf "$over"; mkdir -p "$over"
     if [ "$whole" = 1 ]; then
@@ -208,6 +252,7 @@ play() {
         fail 44 "The Punisher is being set up. Wait for the setup to finish, then try again."
     fi
     check_copy
+    apply_settings          # before the overlay: it says the language
     local dir
     if [ "$KIND" = folder ]; then
         dir="$(game_dir_with_mods "$(cd "$GAME" && pwd)" 1)"
@@ -221,7 +266,6 @@ play() {
     export PUNISHER_HDD_DIR="$DATA/hdd"
     export JSRF_SAVE_DIR="$DATA/cache"         # the shader cache: <this>/shaders
     [ -f "$DATA/gamecontrollerdb.txt" ] && setenv_default PUNISHER_CONTROLLER_DB "$DATA/gamecontrollerdb.txt"
-    apply_settings
     # The same defaults as scripts/run_mac.sh.
     setenv_default RECOMP_AC97_READY 1
     setenv_default RECOMP_VBLANK paced
@@ -384,6 +428,11 @@ prepare() {
             || fail 43 "Translating the game's code made no files. game_files/recomp_log.txt says why."
         echo "$lift_want" > "$lift_stamp"
     fi
+
+    # The Portuguese text, now, so switching the language later is instant.
+    # Not needed to play in English, so a failure here stops nothing.
+    progress 0.55 "Building the Portuguese text from your disc"
+    ptbr_build || echo "== the Portuguese text couldn't be built; logs/pt-br.log says why" >> "$SETUP_LOG"
 
     export JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
     run_step 0.55 0.99 "Building the game for your Mac" bash scripts/rebuild.sh build \

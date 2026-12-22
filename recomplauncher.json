@@ -44,12 +44,24 @@
         "smaa": "0",
         "aniso": "16",
         "widescreen": "0",
-        "mute": "0"
+        "mute": "0",
+        "language": "en"
       }
     }
   ],
-  "groups": [{ "id": "Display" }, { "id": "Picture" }, { "id": "Sound" }],
+  "groups": [{ "id": "Language" }, { "id": "Display" }, { "id": "Picture" }, { "id": "Sound" }],
   "settings": [
+    {
+      "id": "language",
+      "label": "Language",
+      "group": "Language",
+      "help": "Brazilian Portuguese translates the menus, the text, the subtitles and the tutorials. It is built from your own disc the first time you play with it (a few seconds). Voices stay in English.",
+      "choices": [
+        { "label": "English", "set": { "language": "en" } },
+        { "label": "Português (Brasil)", "set": { "language": "pt-br" } }
+      ],
+      "defaults": { "language": "en" }
+    },
     {
       "id": "window_mode",
       "label": "Window",

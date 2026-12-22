@@ -44,7 +44,7 @@ What is done and what comes next is in [ROADMAP.md](ROADMAP.md).
 | Android (Vulkan) | 🚧 plays: **60 fps locked in gameplay**, including the heaviest frame of the first level (6,459 draws), at 720p class (1280×960) with MSAA 4x and on-screen controls. In-engine cutscenes run at 45–57 fps and the tablet warms up to about 80 °C; both are being worked on. Built here only for now: an APK built from your own disc comes next |
 | Windows (Vulkan) | ✅ plays: title, profiles, apartment menu, War Zone mission (loading, cutscenes, first-mission gameplay and movement) verified at 720p with keyboard input. 58-60 fps in menus and cutscenes; the first seconds of a mission hitch (40-55 fps) while shaders and textures are built/loaded and settle at 60. MinGW-w64 build, same Vulkan back end as Android; disc files must be extracted (the toolkit's ISO VFS is POSIX-only). See [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md) |
 
-| Brazilian Portuguese | ✅ menus, the seven text tables (1,356 strings) and 2,183 subtitles and tutorials in 97 level archives. Rebuilt from your own disc by [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` plays the original English |
+| Brazilian Portuguese | ✅ menus, the seven text tables (1,356 strings) and 2,183 subtitles and tutorials in 97 level archives. Rebuilt from your own disc by [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` plays the original English. On RecompLauncher it is the Language setting (English by default) |
 | Installer (macOS, Windows) | ✅ double-click `Instalar The Punisher (Mac).command` or `Instalar The Punisher (Windows).bat`: pick the ISO, language, resolution, MSAA and widescreen; it builds the game and puts a shortcut on the Desktop |
 | Releases | v0.1.0 for macOS (2026-12-19). Android and Windows not yet |
 
@@ -67,8 +67,10 @@ the port, builds it from your own disc and starts it:
 3. Setup builds the game on your Mac, once: 10 to 30 minutes and about 4 GB.
    macOS may ask to install Apple's Command Line Tools; CMake, SDL2, OpenSSL
    and Python 3.12 are installed with Homebrew.
-4. Press Play. Resolution, window, V-Sync, MSAA, SMAA, texture filtering and
-   sound are on the game's Settings tab. Saves are backed up after every
+4. Press Play. Language (English or Brazilian Portuguese), resolution,
+   window, V-Sync, MSAA, SMAA, texture filtering and sound are on the game's
+   Settings tab. Portuguese is built from your disc the first time you play
+   with it, in a few seconds, into the data folder's `cache/pt-br`. Saves are backed up after every
    session, and mods from [GameBanana](https://gamebanana.com/games/14461)
    install from its Mods tab.
 

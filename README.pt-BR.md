@@ -43,7 +43,7 @@ O que já foi feito e o que vem a seguir está no [ROADMAP.pt-BR.md](ROADMAP.pt-
 | Android (Vulkan) | 🚧 já joga: **60 fps travados no gameplay**, inclusive no frame mais pesado da primeira fase (6.459 draws), em classe 720p (1280×960) com MSAA 4x e controles na tela. As cutscenes no motor do jogo rodam entre 45 e 57 fps e o tablet esquenta até uns 80 °C; as duas coisas estão em andamento. Por enquanto só compilado aqui: o APK montado a partir do seu disco vem a seguir |
 | Windows (Vulkan) | ✅ já joga: título, perfis, menu do apartamento, missão War Zone (carregamento, cutscenes e gameplay da primeira fase, incluindo andar) verificados a 720p com teclado. 58–60 fps nos menus e cutscenes; os primeiros segundos de uma missão oscilam (40–55 fps) enquanto shaders e texturas são compilados/carregados e depois voltam a 60. Build MinGW-w64, o mesmo back-end Vulkan do Android; os arquivos do disco precisam ser extraídos (o VFS de ISO do toolkit é só POSIX). Veja [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md) |
 
-| Português do Brasil | ✅ menus, as sete tabelas de texto (1.356 textos) e 2.183 legendas e tutoriais em 97 arquivos de fase. Remontado a partir do seu disco por [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` joga no inglês original |
+| Português do Brasil | ✅ menus, as sete tabelas de texto (1.356 textos) e 2.183 legendas e tutoriais em 97 arquivos de fase. Remontado a partir do seu disco por [`scripts/build_ptbr_mod.py`](scripts/build_ptbr_mod.py); `PUNISHER_LANG=en` joga no inglês original. No RecompLauncher é a configuração Idioma (inglês por padrão) |
 | Instalador (macOS, Windows) | ✅ dois cliques em `Instalar The Punisher (Mac).command` ou `Instalar The Punisher (Windows).bat`: escolha a ISO, o idioma, a resolução, o MSAA e o widescreen; ele compila o jogo e cria um atalho na Mesa |
 | Releases | v0.1.0 para macOS (2026-12-19). Android e Windows ainda não |
 
@@ -66,8 +66,10 @@ port, compila a partir do seu próprio disco e abre o jogo:
 3. A instalação compila o jogo no seu Mac, uma vez só: de 10 a 30 minutos e
    uns 4 GB. O macOS pode pedir para instalar as Command Line Tools da Apple;
    CMake, SDL2, OpenSSL e Python 3.12 são instalados pelo Homebrew.
-4. Aperte Jogar. Resolução, janela, V-Sync, MSAA, SMAA, filtro de texturas e
-   som ficam na aba de configurações do jogo. Os saves ganham backup depois
+4. Aperte Jogar. Idioma (inglês ou português do Brasil), resolução, janela,
+   V-Sync, MSAA, SMAA, filtro de texturas e som ficam na aba de configurações
+   do jogo. O português é montado a partir do seu disco na primeira vez que
+   você joga com ele, em poucos segundos, em `cache/pt-br` na pasta de dados. Os saves ganham backup depois
    de cada sessão, e os mods do [GameBanana](https://gamebanana.com/games/14461)
    se instalam pela aba Mods.
 

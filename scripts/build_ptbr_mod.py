@@ -8,6 +8,8 @@ mods/pt-br/*.json, and writes the overlay archive to mods/pt-br/data/tables.vpp.
 
 Usage:
   python3 scripts/build_ptbr_mod.py --iso "/path/to/Punisher, The (USA).iso"
+
+--iso also takes the folder of an extracted disc (the one with default.xbe).
 """
 import argparse
 import json
@@ -31,8 +33,23 @@ SAFE_FOLD = str.maketrans({
 })
 
 
+def _folder_files(root):
+    """(disc path with a leading slash, real path) for every file of an
+    extracted disc folder. Names compare without case, as on the disc."""
+    for d, _, files in os.walk(root):
+        for n in files:
+            real = os.path.join(d, n)
+            yield "/" + os.path.relpath(real, root).replace(os.sep, "/"), real
+
+
 def extract_from_iso(iso_path, target_path):
     target_lower = target_path.lower()
+    if os.path.isdir(iso_path):
+        for disc, real in _folder_files(iso_path):
+            if disc.lower() == target_lower:
+                with open(real, "rb") as f:
+                    return f.read()
+        raise RuntimeError(f"{target_path} not found inside {iso_path}")
     with open(iso_path, "rb") as f:
         part_off = None
         for off in (0, 0x18300000, 0xFD90000, 0x2080000):
@@ -256,6 +273,13 @@ def patch_compressed_vpp_v3(blob, text_tr, obj_tr, fold_unsupported=False):
 
 def iter_iso_shipping_vpps(iso_path):
     """Yield (rel_path_no_leading_slash, bytes) for all /data/shipping/**/*.vpp in ISO."""
+    if os.path.isdir(iso_path):
+        for disc, real in sorted(_folder_files(iso_path)):
+            low = disc.lower()
+            if low.startswith("/data/shipping/") and low.endswith(".vpp"):
+                with open(real, "rb") as f:
+                    yield disc.lstrip("/"), f.read()
+        return
     with open(iso_path, "rb") as f:
         part_off = None
         for off in (0, 0x18300000, 0xFD90000, 0x2080000):
@@ -297,7 +321,7 @@ def iter_iso_shipping_vpps(iso_path):
 
 def main():
     ap = argparse.ArgumentParser(description="Build PT-BR translation mod (tables.vpp + level subtitles)")
-    ap.add_argument("--iso", required=True, help="Path to The Punisher (USA) Xbox ISO")
+    ap.add_argument("--iso", required=True, help="Path to The Punisher (USA) Xbox ISO, or the extracted disc folder")
     ap.add_argument("--mod-dir", default="mods/pt-br")
     ap.add_argument("--out", default="mods/pt-br/data/tables.vpp")
     ap.add_argument("--install-dir", default=None,

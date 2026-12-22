@@ -122,6 +122,7 @@ extern ptrdiff_t g_xbox_mem_offset;
  * (The design is JSRF-Unleashed's xbox_nv2a_fence_wait, MIT.) */
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "recomp_types.h"
 
@@ -141,6 +142,41 @@ static int s_fence_waiting;
 static unsigned long s_fence_waits, s_fence_left, s_fence_kicks;
 static uint64_t s_fence_wait_ns, s_fence_win_t0;
 static unsigned long s_fence_win_waits;
+
+/* PUNISHER_FENCE_CALLERS=1: the wait time of each ten seconds split by who
+ * asked -- the return address into D3D and the first code address above it
+ * on the stack (the title's caller of that D3D call) -- for finding which
+ * frame step stands waiting for the GPU. */
+static struct { uint32_t ret, up; unsigned long n; uint64_t ns; } s_fwc[24];
+static int fence_callers_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PUNISHER_FENCE_CALLERS"); on = e && *e == '1'; }
+    return on;
+}
+static void fence_caller_note(uint32_t ret, uint32_t up, uint64_t ns)
+{
+    int i, slot = -1;
+    for (i = 0; i < 24; i++) {
+        if (s_fwc[i].n && s_fwc[i].ret == ret && s_fwc[i].up == up) { slot = i; break; }
+        if (!s_fwc[i].n && slot < 0) slot = i;
+    }
+    if (slot < 0) return;
+    s_fwc[slot].ret = ret; s_fwc[slot].up = up; s_fwc[slot].n++; s_fwc[slot].ns += ns;
+}
+static void fence_callers_report(double secs)
+{
+    int i, j;
+    for (i = 0; i < 24; i++) {            /* most time first */
+        int best = i;
+        for (j = i + 1; j < 24; j++) if (s_fwc[j].ns > s_fwc[best].ns) best = j;
+        if (best != i) { __typeof__(s_fwc[0]) x = s_fwc[i]; s_fwc[i] = s_fwc[best]; s_fwc[best] = x; }
+        if (!s_fwc[i].n) break;
+        fprintf(stderr, "[D3D]   fence caller %08X <- %08X: %.1f waits/s, %.1f ms/s\n",
+                s_fwc[i].ret, s_fwc[i].up, s_fwc[i].n / secs, s_fwc[i].ns / 1e6 / secs);
+    }
+    memset(s_fwc, 0, sizeof s_fwc);
+}
 
 /* For the kick watchdog's freeze report (main.c): whether the title is inside
  * D3D_BlockOnTime right now, and for which fence. */
@@ -188,10 +224,69 @@ void sub_00323100(void)
     g_esp += 4;                                             /* ret */
 }
 
+/* ── One frame ahead instead of a full stop after every Present ──────────
+ *
+ * With the byte at 0xBA7BA1 set (cutscenes, menus and levels all set it),
+ * the title follows each Present with InsertFence + BlockOnTime on that new
+ * fence: it stands still until the GPU has finished the frame it just
+ * handed over. On the console the GPU is done a moment later. Here the "GPU"
+ * is the pushbuffer walk on another core, so the title's next frame cannot
+ * start until the walk ends, and the two run one after the other: a frame
+ * costs the title's work plus the walk's, where the two side by side would
+ * cost the larger. On the tablet that is the in-engine cutscenes at 45-57
+ * fps with the walk only two thirds busy.
+ *
+ * PUNISHER_FRAME_AHEAD=1: at these 13 call sites (each one a Present, the
+ * flag test, InsertFence(0) and BlockOnTime(fence, 4) -- found by pattern in
+ * the lifted code), wait for the fence of the PREVIOUS frame instead. The
+ * title then builds frame N+1 while frame N is walked, and never gets more
+ * than one frame ahead of what it asked to have finished. D3D's own swap
+ * throttle (the wait inside Present) still bounds the queue as on the
+ * console. */
+static const uint32_t k_after_present[] = {
+    0x00095748u, 0x000BCA02u, 0x000C4C17u, 0x000CACB3u, 0x000CAD31u,
+    0x00131860u, 0x001318DFu, 0x0016CEF3u, 0x0016FE03u, 0x00170055u,
+    0x001C3299u, 0x001C330Au, 0x001C3354u,
+};
+static uint32_t s_ahead_prev;
+static unsigned long s_ahead_n;
+static int frame_ahead_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_FRAME_AHEAD");
+        on = e && *e == '1';
+        fprintf(stderr, "[D3D] after Present: %s (PUNISHER_FRAME_AHEAD)\n",
+                on ? "wait for the frame before, one frame ahead"
+                   : "wait for the frame just presented, as the title does");
+    }
+    return on;
+}
+static int after_present_site(uint32_t ret)
+{
+    unsigned i;
+    for (i = 0; i < sizeof k_after_present / sizeof k_after_present[0]; i++)
+        if (k_after_present[i] == ret) return 1;
+    return 0;
+}
+
 void sub_00322C90(void)
 {
     uint32_t dev = host_fence_wait_on() ? MEM32(D3D_DEVICE_PTR) : 0;
+    uint32_t entry_esp = g_esp, entry_ret = MEM32(g_esp);
 
+    if (dev && after_present_site(entry_ret) && frame_ahead_on()) {
+        uint32_t t = MEM32(g_esp + 4), prev = s_ahead_prev;
+        s_ahead_prev = t;
+        s_ahead_n++;
+        if ((s_ahead_n & (s_ahead_n - 1)) == 0 && s_ahead_n >= 64)
+            fprintf(stderr, "[D3D] after Present: %lu waits moved one frame back\n", s_ahead_n);
+        if (!prev) {                    /* nothing earlier to wait for */
+            g_esp += 12;                /* ret 8 */
+            return;
+        }
+        MEM32(g_esp + 4) = prev;        /* the caller's argument, popped by ret 8 */
+    }
     g_d3d_block_fence = MEM32(g_esp + 4);
     __atomic_fetch_add(&g_d3d_block_depth, 1, __ATOMIC_RELAXED);
 
@@ -255,11 +350,20 @@ void sub_00322C90(void)
               clock_gettime(CLOCK_MONOTONIC, &t1);
               n = (uint64_t)t1.tv_sec * 1000000000ull + (uint64_t)t1.tv_nsec;
               s_fence_wait_ns += n - wait_t0; s_fence_win_waits++;
+              if (fence_callers_on()) {
+                  uint32_t up = 0, k;
+                  for (k = 3; k < 48 && !up; k++) {
+                      uint32_t v = MEM32(entry_esp + 4 * k);
+                      if (v >= 0x00011000u && v < 0x00330000u) up = v;
+                  }
+                  fence_caller_note(entry_ret, up, n - wait_t0);
+              }
               if (!s_fence_win_t0) s_fence_win_t0 = n;
               if (n - s_fence_win_t0 >= 10000000000ull) {
                   fprintf(stderr, "[D3D] fence: %.1f waits/s, %.1f ms/s waiting for the GPU\n",
                           s_fence_win_waits * 1e9 / (double)(n - s_fence_win_t0),
                           s_fence_wait_ns * 1e3 / (double)(n - s_fence_win_t0));
+                  if (fence_callers_on()) fence_callers_report((n - s_fence_win_t0) / 1e9);
                   s_fence_win_t0 = n; s_fence_wait_ns = 0; s_fence_win_waits = 0;
               } }
             if ((s_fence_waits & (s_fence_waits - 1)) == 0 && s_fence_waits >= 1024)

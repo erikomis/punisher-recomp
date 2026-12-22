@@ -236,9 +236,9 @@ void sub_00323100(void)
  * cost the larger. On the tablet that is the in-engine cutscenes at 45-57
  * fps with the walk only two thirds busy.
  *
- * PUNISHER_FRAME_AHEAD=1: at these 13 call sites (each one a Present, the
- * flag test, InsertFence(0) and BlockOnTime(fence, 4) -- found by pattern in
- * the lifted code), wait for the fence of the PREVIOUS frame instead. The
+ * PUNISHER_FRAME_AHEAD=1 (the default on Android): at these 13 call sites
+ * (each one a Present, the flag test, InsertFence(0) and BlockOnTime(fence,
+ * 4) -- found by pattern in the lifted code), wait for the fence of the PREVIOUS frame instead. The
  * title then builds frame N+1 while frame N is walked, and never gets more
  * than one frame ahead of what it asked to have finished. D3D's own swap
  * throttle (the wait inside Present) still bounds the queue as on the
@@ -254,8 +254,15 @@ static int frame_ahead_on(void)
 {
     static int on = -1;
     if (on < 0) {
+        /* On by default on Android: on the tablet the cutscene's worst ten
+         * seconds went from 54.7 to 57.8 fps with it, the picture the same.
+         * Elsewhere off until measured. PUNISHER_FRAME_AHEAD=0/1 either way. */
         const char *e = getenv("PUNISHER_FRAME_AHEAD");
+#if defined(__ANDROID__)
+        on = !(e && *e == '0');
+#else
         on = e && *e == '1';
+#endif
         fprintf(stderr, "[D3D] after Present: %s (PUNISHER_FRAME_AHEAD)\n",
                 on ? "wait for the frame before, one frame ahead"
                    : "wait for the frame just presented, as the title does");

@@ -26,6 +26,11 @@ HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_ID=io.github.erikomis.punisher
 SDK="${ANDROID_HOME:-$HOME/Android/sdk}"
 NDK="${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK}"
+# An NDK on a disk image is gone after a reboot until the image is mounted
+# again; without this the build below found no compiler, built nothing and
+# still ended with status 0.
+[ -d "$NDK/toolchains/llvm/prebuilt" ] \
+    || { echo "no NDK at $NDK (if it is on a disk image, mount it again)" >&2; exit 1; }
 API="${ANDROID_API:-31}"
 TARGET_API=35
 ABI=arm64-v8a

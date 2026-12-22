@@ -316,7 +316,7 @@ index 87788ed..7395024 100644
 +
  #endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..a5c935c 100644
+index fa82d87..1355113 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -209,6 +209,14 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
@@ -522,16 +522,24 @@ index fa82d87..a5c935c 100644
          return;
      }
      if (!s_exec_inited) {
-@@ -4574,6 +4685,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4574,6 +4685,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                      param, 10);
      }
-+    if (subch == 0 && pb_gpu_frontend())
++    if (subch == 0 && pb_gpu_frontend()) {
 +        nv2a_gl_method(method, param);
++        /* A draw's own geometry -- array addresses and formats, begin/end,
++         * indices, ranges, inline vertices -- only feeds the executor's
++         * rasteriser, which does not run while the front end draws (it kept
++         * statistics, and read the first vertex of every draw for them). */
++        if ((method >= 0x1720u && method < 0x17A0u) || method == 0x17FCu
++                || (method >= 0x1800u && method < 0x181Cu))
++            return;
++    }
      if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
          tex_stage_method(method, param);
          return;
-@@ -4602,7 +4715,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4602,7 +4723,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
       * enter it. So for a mirrored fence the latch carries the mirror's fence
       * bits and the marker's address, which is what a GPU that had consumed
       * everything would report. */
@@ -545,7 +553,19 @@ index fa82d87..a5c935c 100644
          volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
  
          if (!r)
-@@ -4799,6 +4917,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4723,7 +4849,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
+                     s_gpu.clear_color, 10);
+         clear_surface(param);
+-        if (param & 0x01)                         /* Z */
++        /* The software depth buffer is the rasteriser's: with a GPU front
++         * end nothing reads it, and clearing it wrote 5 MB (1280x1024
++         * floats) for every depth clear, several a frame. */
++        if ((param & 0x01) && !pb_gpu_frontend())  /* Z */
+             zbuf_clear();
+         break;
+ 
+@@ -4799,6 +4928,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * XDK 3925 needs it: its flips are queued by that handler. */
          if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
              xbox_Nv2aPgraphWaitAck(100);
@@ -554,7 +574,7 @@ index fa82d87..a5c935c 100644
          if (!nv2a_pb_exec_flip_pacing()) {
              if (!imm_vertex_method(method, param))
                  note_unhandled(method, param);   /* as before the hold */
-@@ -4868,7 +4988,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4868,7 +4999,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
              draws_at_flip = s_gpu.draws;
          }
@@ -563,6 +583,16 @@ index fa82d87..a5c935c 100644
              extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
              uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
                                                 : s_gpu.color_offset;
+@@ -5049,6 +5180,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+             if (a->size == 7)                   /* SIZE_3W */
+                 a->size = 3;
+             a->stride = (param >> 8)  & 0xFF;
++        } else if (pb_gpu_frontend()) {
++            /* The front end has had it; immediate vertices and the count of
++             * methods the executor does not model are its rasteriser's. */
+         } else if (!imm_vertex_method(method, param)) {
+             note_unhandled(method, param);
+         }
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
 index a339477..7d46164 100644
 --- a/src/kernel/nv2a_pb_scan.c

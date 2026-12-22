@@ -5944,9 +5944,19 @@ static int g_rd_dirty = 1;          /* a method that is not geometry has arrived
 static struct {
     int      valid, slot, ntex;
     uint32_t prim, flips, frames;
+    uint32_t run;                   /* repeats taken since the complete draw */
     TexProbe tex[4];
 } g_rd;
 static unsigned long g_rd_taken, g_rd_full;
+/* A repeat re-hashes its textures' samples one time in this many. Each check
+ * is 64 reads spread over the texture, a cache miss apiece: in the tablet's
+ * cutscene profile, a twentieth of the walker for draws whose textures had
+ * not moved. Within a run nothing but geometry arrives -- no surface change,
+ * no semaphore, nothing the title could have waited on before rewriting a
+ * texture -- so what is skipped is a check that cannot be ordered against
+ * the title's writes anyway; the run's first draw (the complete one) and
+ * every eighth repeat still compare. */
+#define RD_TEXCHECK_EVERY 8u
 static int rd_textures_same(void)
 {
     static uint32_t pw[257];
@@ -6182,7 +6192,8 @@ static void do_draw_body(void)
     }
     rd = g_rd_on && !g_rd_dirty && g_rd.valid && !inl && S.prim == g_rd.prim
       && S.flips == g_rd.flips && S.frames == g_rd.frames
-      && g_rd.slot >= 0 && g_cur_slot == g_rd.slot && rd_textures_same();
+      && g_rd.slot >= 0 && g_cur_slot == g_rd.slot
+      && ((++g_rd.run & (RD_TEXCHECK_EVERY - 1)) || rd_textures_same());
     if (rd) { slot = g_rd.slot; g_rd_taken++; }
     else {
         g_rd.valid = 0;
@@ -7541,7 +7552,7 @@ static void do_draw_body(void)
     /* A complete draw: the next may repeat it (g_rd). */
     if (g_rd_on && !inl && !rd_surf && !wide2d && !g_wide_squeeze && g_wide_shift == 0.0f) {
         g_rd.valid = 1; g_rd.slot = slot; g_rd.prim = S.prim;
-        g_rd.flips = S.flips; g_rd.frames = S.frames;
+        g_rd.flips = S.flips; g_rd.frames = S.frames; g_rd.run = 0;
         g_rd_dirty = 0;
     }
     rd_same_state: ;

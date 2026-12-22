@@ -33,6 +33,21 @@ SAFE_FOLD = str.maketrans({
 })
 
 
+def safe_name(name):
+    """A disc entry name that can't leave its folder: no separators, NUL,
+    "." or ".." (a damaged or crafted image could hold any of them)."""
+    return bool(name) and name not in (".", "..") and not any(c in name for c in "/\\\0")
+
+
+def contained(root, rel):
+    """root/rel, refused unless it stays inside root."""
+    root = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(root, rel))
+    if os.path.commonpath([root, path]) != root:
+        raise RuntimeError(f"refusing to write outside {root}: {rel!r}")
+    return path
+
+
 def _folder_files(root):
     """(disc path with a leading slash, real path) for every file of an
     extracted disc folder. Names compare without case, as on the disc."""
@@ -72,6 +87,8 @@ def extract_from_iso(iso_path, target_path):
                     continue
                 l, r, esec, esz, attr, nlen = struct.unpack_from("<HHIIBB", data, pos)
                 name = data[pos + 14 : pos + 14 + nlen].decode("latin1")
+                if not safe_name(name):
+                    raise RuntimeError(f"bad file name in the disc image: {name!r}")
                 full = f"{prefix}/{name}"
                 if r:
                     stack.append(r * 4)
@@ -303,6 +320,8 @@ def iter_iso_shipping_vpps(iso_path):
                     continue
                 l, r, esec, esz, attr, nlen = struct.unpack_from("<HHIIBB", data, pos)
                 name = data[pos + 14 : pos + 14 + nlen].decode("latin1")
+                if not safe_name(name):
+                    raise RuntimeError(f"bad file name in the disc image: {name!r}")
                 full = f"{prefix}/{name}"
                 if r:
                     stack.append(r * 4)
@@ -400,13 +419,13 @@ def main():
             new_blob, n = patch_compressed_vpp_v3(blob, text_tr, obj_tr, args.fold_tildes)
             if n > 0:
                 lvl_str_total += n
-                out_p = os.path.join(out_root, rel)
+                out_p = contained(out_root, rel)
                 os.makedirs(os.path.dirname(out_p), exist_ok=True)
                 with open(out_p, "wb") as f:
                     f.write(new_blob)
                 patched_levels.append((rel, out_p))
                 if args.install_dir:
-                    dst_p = os.path.join(args.install_dir, rel)
+                    dst_p = contained(args.install_dir, rel)
                     os.makedirs(os.path.dirname(dst_p), exist_ok=True)
                     with open(dst_p, "wb") as f:
                         f.write(new_blob)

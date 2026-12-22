@@ -10810,10 +10810,12 @@ static void pace_sleep(const struct timespec *ts)
  * the frame's moment. A sleep that runs more than three quarters of the way
  * into the spin widens it at once, to what that sleep overran by and 0.2 ms
  * more (1.2 ms at most); frames on time narrow it back by 2 us each.
- * RECOMP_PACE_SPIN_US fixes it instead (1200: as before). Windows, macOS, iOS
- * and Android keep 1.2 ms. (From spriteice's measurements on a ROG Xbox Ally
- * X.) */
-#if defined(__linux__) && !defined(__ANDROID__)
+ * RECOMP_PACE_SPIN_US fixes it instead (1200: as before). Android too: there
+ * the 1.2 ms spin was 6% of the walker in the tablet's cutscene profile, on a
+ * tablet that heat already slows; a sleep that overruns widens the spin back,
+ * as above. Windows, macOS and iOS keep 1.2 ms. (From spriteice's
+ * measurements on a ROG Xbox Ally X.) */
+#if defined(__linux__)
 #include <errno.h>
 #define PACE_ABSOLUTE 1
 static double g_pace_margin = -1.0, g_pace_margin_min;

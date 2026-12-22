@@ -3805,9 +3805,18 @@ static void *q_put(uint32_t op, uint32_t n)
     return h + 2;
 }
 
+/* While the thread sleeps (it has caught up), waking it is a futex call on
+ * the walker, the busier of the two: the tablet's cutscene profile had 6% of
+ * the walker there, a wake each 4 KB. So a sleeping thread is handed eight
+ * batches at once; an awake one still gets each batch as it fills, and
+ * q_flush (a flip, a synchronous call) still hands over everything at once. */
+#define Q_BATCH_ASLEEP (8u * Q_BATCH)
 static void q_send(void)
 {
-    if (g_q_wp - g_q_sent >= Q_BATCH) q_flush();
+    uint64_t n = g_q_wp - g_q_sent;
+    if (n >= Q_BATCH
+        && (n >= Q_BATCH_ASLEEP || !atomic_load_explicit(&g_q_asleep, memory_order_relaxed)))
+        q_flush();
 }
 
 static uint32_t q_sync(QSync *sy)

@@ -66,6 +66,19 @@ void nv_window_wait_visible(void)
         SDL_Delay(50);
 }
 
+/* The Vulkan pipeline cache (nv2a_vulkan.c), written at the end of the next
+ * frame. Quitting waits up to wait_ms for it, so the pipelines made since the
+ * last 60 s save are there next time and are not built again mid-game. */
+unsigned nv_vk_cache_save(void);
+int nv_vk_cache_saved(unsigned ticket);
+static void save_caches(Uint32 wait_ms)
+{
+    unsigned t = nv_vk_cache_save();
+    Uint32 t0 = SDL_GetTicks();
+    while (!nv_vk_cache_saved(t) && SDL_GetTicks() - t0 < wait_ms)
+        SDL_Delay(5);
+}
+
 static int env_int(const char *name, int dflt)
 {
     const char *v = getenv(name);
@@ -321,6 +334,11 @@ int punisher_host_window_main(int (*guest_main)(void))
                 quit = 1;
                 break;
             case SDL_APP_WILLENTERBACKGROUND:
+                /* Android may end the process from here without a word
+                 * (swiped from recents, low memory): keep what was built. */
+                save_caches(0);
+                s_visible = 0;
+                break;
             case SDL_APP_DIDENTERBACKGROUND:
                 s_visible = 0;
                 break;
@@ -344,6 +362,8 @@ int punisher_host_window_main(int (*guest_main)(void))
      * game leaves the screen and the recents list instead of the system
      * finding a dead process behind a live task; give the UI thread a
      * moment to do it. */
+    if (quit)
+        save_caches(1000);
     if (quit && SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0) == 0)
         SDL_Delay(300);
     exit(done ? s_guest_rc : 0);

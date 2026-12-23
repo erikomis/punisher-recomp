@@ -61,6 +61,19 @@ int nv_window_refresh_hz(void) { return s_refresh_hz; }
 void nv_window_wait_visible(void);
 void nv_window_wait_visible(void) { }   /* no Android-style surface loss */
 
+/* The Vulkan pipeline cache (nv2a_vulkan.c), written at the end of the next
+ * frame. Quitting waits up to wait_ms for it, so the pipelines made since the
+ * last 60 s save are there next time and are not built again mid-game. */
+unsigned nv_vk_cache_save(void);
+int nv_vk_cache_saved(unsigned ticket);
+static void save_caches(Uint32 wait_ms)
+{
+    unsigned t = nv_vk_cache_save();
+    Uint32 t0 = SDL_GetTicks();
+    while (!nv_vk_cache_saved(t) && SDL_GetTicks() - t0 < wait_ms)
+        SDL_Delay(5);
+}
+
 /* Anti-aliasing and picture preferences, from the environment:
  * PUNISHER_MSAA (samples, default 2 -- 4x at 1080p/4K doubles VRAM bandwidth),
  * PUNISHER_SMAA (0/1, default 0), PUNISHER_WIDESCREEN (0/1, default 0). */
@@ -334,5 +347,7 @@ int punisher_host_window_main(int (*guest_main)(void))
     }
     /* Closing the window ends the process: lifted code cannot be stopped
      * mid-flight. atexit handlers still run. */
+    if (quit)
+        save_caches(1000);
     exit(done ? s_guest_rc : 0);
 }

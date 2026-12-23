@@ -1985,6 +1985,11 @@ static char   g_pc_path[1200];
 static size_t g_pc_saved;
 static double g_pc_saved_at;
 static int    g_pc_dirty;
+/* Asked for by the window (closing, or Android going to the background) and
+ * done by this thread at the end of its next frame, where the 60 s save
+ * already runs: the cache is only ever read and written from here. */
+static atomic_int  g_pc_req;
+static atomic_uint g_pc_done;
 
 static void pcache_load(const char *dir)
 {
@@ -3278,7 +3283,30 @@ static void vk_present(uint32_t h, uint32_t pw, uint32_t ph)
     /* The pipeline cache, while the game runs: Android ends an app without
      * telling it, so waiting for the report would lose a session's worth.
      * Saved every 60 s instead of 20 s to avoid periodic I/O hitches. */
-    if (g_pc_dirty && now_ms() - g_pc_saved_at > 60000.0) pcache_save();
+    if (atomic_exchange(&g_pc_req, 0)) {
+        if (g_pc_dirty) pcache_save();
+        atomic_fetch_add(&g_pc_done, 1);
+    } else if (g_pc_dirty && now_ms() - g_pc_saved_at > 60000.0) pcache_save();
+}
+
+/* For the window: the pipeline cache written out at the end of the next
+ * frame. nv_vk_cache_save() asks and returns a ticket (0: no device, nothing
+ * to wait for); nv_vk_cache_saved(ticket) says whether that save is done.
+ * Quitting waits a moment for it, so the pipelines made since the last 60 s
+ * save are there next time instead of being built again mid-game. */
+unsigned nv_vk_cache_save(void);
+unsigned nv_vk_cache_save(void)
+{
+    unsigned t;
+    if (!g_dev || !g_pc_path[0]) return 0;
+    t = atomic_load(&g_pc_done) + 1;
+    atomic_store(&g_pc_req, 1);
+    return t;
+}
+int nv_vk_cache_saved(unsigned ticket);
+int nv_vk_cache_saved(unsigned ticket)
+{
+    return !ticket || (int)(atomic_load(&g_pc_done) - ticket) >= 0;
 }
 
 /* ---- the rest ------------------------------------------------------------------------------------ */

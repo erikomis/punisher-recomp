@@ -14,7 +14,9 @@
  *   shaders\      the renderer's shader and pipeline caches
  *   env.txt       optional NAME=value lines, as a shell's environment
  *   punisher.log  this run's log (stdout and stderr are redirected to it)
- * Any of these can be overridden from the environment before main() runs.
+ * Any of these can be overridden from the environment before main() runs:
+ * PUNISHER_DATA_DIR moves the whole folder and PUNISHER_LOG the log, which
+ * is how punisher.sh (RecompLauncher) puts them in the launcher's data folder.
  *
  * The toolkit's xiso_vfs (disc files straight from an .iso) is POSIX-only,
  * so on Windows the disc contents have to be extracted into game_files\.
@@ -123,12 +125,32 @@ static FILE *win_fopen(const char *path, const char *mode)
     return _wfopen(wp, wm);
 }
 
+/* An environment variable in UTF-8, as win_fopen and the shader cache take
+ * paths: getenv gives the ANSI code page, which can't hold every name. */
+static const char *env_utf8(const char *name, char *buf, size_t size)
+{
+    wchar_t wn[64], wv[1024];
+    DWORD n;
+    if (!MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 64))
+        return NULL;
+    n = GetEnvironmentVariableW(wn, wv, 1024);
+    if (!n || n >= 1024)
+        return NULL;
+    if (!WideCharToMultiByte(CP_UTF8, 0, wv, -1, buf, (int)size, NULL, NULL))
+        return NULL;
+    return buf;
+}
+
 static FILE *s_logfile;
 
 static void log_start(const char *dir)
 {
-    char path[1024];
-    snprintf(path, sizeof path, "%s\\punisher.log", dir);
+    char path[1024], buf[1024];
+    const char *log = env_utf8("PUNISHER_LOG", buf, sizeof buf);
+    if (log && *log)
+        snprintf(path, sizeof path, "%s", log);
+    else
+        snprintf(path, sizeof path, "%s\\punisher.log", dir);
     s_logfile = win_fopen(path, "w");
     if (!s_logfile)
         return;
@@ -168,21 +190,25 @@ static void read_env_file(const char *dir)
 void punisher_win32_paths(void);
 void punisher_win32_paths(void)
 {
-    char *pref = SDL_GetPrefPath(NULL, "punisher-recomp");
+    char buf[1024];
+    const char *own = env_utf8("PUNISHER_DATA_DIR", buf, sizeof buf);
+    char *pref = (own && *own) ? NULL : SDL_GetPrefPath(NULL, "punisher-recomp");
     char hdd[1024], shaders[1024];
     size_t n;
 
     /* No organisation folder, as on the Mac (~/Library/Application Support/
      * punisher-recomp): SDL returns %APPDATA%\punisher-recomp\ in UTF-8, which is what the
      * renderer's UTF-8 shader cache paths expect. Drop the trailing slash. */
-    if (pref) {
+    if (own && *own) {
+        snprintf(s_data, sizeof s_data, "%s", own);
+    } else if (pref) {
         snprintf(s_data, sizeof s_data, "%s", pref);
         SDL_free(pref);
-        n = strlen(s_data);
-        while (n && (s_data[n - 1] == '\\' || s_data[n - 1] == '/'))
-            s_data[--n] = 0;
     } else
         snprintf(s_data, sizeof s_data, "punisher-recomp-data");
+    n = strlen(s_data);
+    while (n > 3 && (s_data[n - 1] == '\\' || s_data[n - 1] == '/'))
+        s_data[--n] = 0;
     _mkdir(s_data);
     log_start(s_data);
 

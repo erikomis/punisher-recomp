@@ -6,10 +6,10 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your own The Punisher for the original Xbox, the USA release (title ID 54510018): its disc image (.iso, XISO or a full dump), or a folder with the disc's files and default.xbe in it. Other regions haven't been tried.",
+      "label": "Your own The Punisher for the original Xbox, the USA release (title ID 54510018): its disc image (.iso: an XISO or a full Redump-style dump of the disc both work), or a folder with the disc's files and default.xbe in it. Other regions haven't been tried.",
       "help": "The game reads its data straight from your disc image while it plays, so keep it where it is.",
       "formats": [{ "type": "file", "extensions": ["iso", "xiso"] }, { "type": "folder" }],
-      "check": { "file": "default.xbe", "xdvdfs": "default.xbe" },
+      "check": { "file": "default.xbe" },
       "dumps": [
         { "name": "USA (XISO)", "size": 2928345088, "crc32": "aa137fac" }
       ]

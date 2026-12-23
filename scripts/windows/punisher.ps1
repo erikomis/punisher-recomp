@@ -306,17 +306,26 @@ function New-PrivateAcl {
     return $ds
 }
 
-# <p> as a folder only this player can change: made with that ACL in one
-# step, or, when an earlier setup of ours made it open, closed (the ACL is
-# passed on to what is inside). Someone else's folder is never used.
+# <p> as a folder only this player can change, made with that ACL in one
+# step. One an earlier setup of ours left open to others may have had its
+# programs swapped, so nothing in it is kept, not even the MSYS2 download:
+# it is moved aside and deleted (rmdir /s doesn't follow a junction someone
+# may have left in it), and MSYS2 is unpacked again from the checked base.
+# Someone else's folder is never used.
 function Use-PrivateFolder([string]$p) {
     try {
+        if ((Test-Path -LiteralPath $p) -and -not (Test-PrivateTree $p) -and
+                (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $script:MeSid) {
+            $old = "$p.untrusted-$([guid]::NewGuid().ToString('N'))"
+            Write-Log "== $p was left open to other users by an earlier setup: its files can't be trusted, so it goes ($old) and MSYS2 is set up afresh"
+            [IO.Directory]::Move($p, $old)
+            # Its own try: Windows PowerShell turns a native program's stderr
+            # into an error, which 'Stop' would make end this function.
+            try { & "$env:SystemRoot\System32\cmd.exe" /d /c rmdir /s /q "$old" 2>$null } catch { }
+            if (Test-Path -LiteralPath $old) { Write-Log "== couldn't delete all of ${old}, which can be deleted by hand" }
+        }
         if (-not (Test-Path -LiteralPath $p)) {
             [IO.Directory]::CreateDirectory($p, (New-PrivateAcl)) | Out-Null
-        } elseif (-not (Test-PrivateTree $p) -and
-                  (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $script:MeSid) {
-            Write-Log "== $p was made by an earlier setup open to other users: closing it"
-            (Get-Item -LiteralPath $p).SetAccessControl((New-PrivateAcl))
         }
         return (Test-PrivateTree $p)
     } catch {

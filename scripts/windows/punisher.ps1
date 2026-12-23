@@ -294,7 +294,10 @@ function Test-PrivateTree([string]$root) {
     return $true
 }
 
-function New-PrivateAcl {
+# -WithOwner for a new folder only: making an existing folder ours again
+# needs WRITE_OWNER, which its owner doesn't have (only WRITE_DAC), so
+# SetAccessControl would be refused even with the same owner.
+function New-PrivateAcl([switch]$WithOwner) {
     $ds = New-Object Security.AccessControl.DirectorySecurity
     $ds.SetAccessRuleProtection($true, $false)
     foreach ($sid in $script:MeSid, 'S-1-5-18', 'S-1-5-32-544') {
@@ -302,7 +305,7 @@ function New-PrivateAcl {
             (New-Object Security.Principal.SecurityIdentifier($sid)), 'FullControl',
             'ContainerInherit, ObjectInherit', 'None', 'Allow')))
     }
-    $ds.SetOwner((New-Object Security.Principal.SecurityIdentifier($script:MeSid)))
+    if ($WithOwner) { $ds.SetOwner((New-Object Security.Principal.SecurityIdentifier($script:MeSid))) }
     return $ds
 }
 
@@ -312,7 +315,7 @@ function New-PrivateAcl {
 function Use-PrivateFolder([string]$p) {
     try {
         if (-not (Test-Path -LiteralPath $p)) {
-            [IO.Directory]::CreateDirectory($p, (New-PrivateAcl)) | Out-Null
+            [IO.Directory]::CreateDirectory($p, (New-PrivateAcl -WithOwner)) | Out-Null
         } elseif (-not (Test-PrivateTree $p) -and
                   (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $script:MeSid) {
             Write-Log "== $p was made by an earlier setup open to other users: closing it"

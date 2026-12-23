@@ -1,0 +1,9 @@
+# bash can't read a script with CRLF line endings, which core.autocrlf gives
+# every text file in a Windows checkout: shell scripts, Python and patches
+# (applied byte for byte) keep LF everywhere. cmd.exe wants CRLF.
+*.sh      text eol=lf
+*.py      text eol=lf
+*.patch   text eol=lf
+*.command text eol=lf
+*.cmd     text eol=crlf
+*.bat     text eol=crlf

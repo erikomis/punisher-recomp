@@ -1,25 +1,30 @@
 #!/bin/bash
-# The Punisher for macOS: build it from your own disc once, then play.
+# The Punisher for macOS and Windows: build it from your own disc once, then
+# play.
 #
 #   ./punisher.sh --prepare --game <disc.iso | extracted folder>
 #   ./punisher.sh --play    --game <disc.iso | extracted folder>
 #
-# This is the one program RecompLauncher runs (recomplauncher.json): the
-# setup step is --prepare, Play is --play. It works the same by hand.
+# This is the program RecompLauncher runs (recomplauncher.json): the setup
+# step is --prepare, Play is --play. It works the same by hand. On Windows
+# the launcher runs punisher.cmd, which finds or installs MSYS2 (see
+# scripts/windows/punisher.ps1) and runs this script in its UCRT64 shell.
 #
-# --prepare checks the copy, installs what the build needs with Homebrew,
-# then runs scripts/rebuild.sh (toolkit, venv, extract, analyse, lift,
-# build) into this folder. It never opens a window and prints
-# "progress <0..1> <text>" lines. When the game in this folder was already
-# built from the same sources and the same default.xbe it prints
-# "progress 1 Already built" and stops.
+# --prepare checks the copy, installs what the build needs with Homebrew on
+# the Mac, then runs scripts/rebuild.sh (toolkit, venv, extract, analyse,
+# lift, build) into this folder. On Windows MSYS2 has the tools and its
+# Python is used as it is, and the whole disc is extracted into game_files/
+# (the toolkit reads an .iso only on POSIX hosts). It never opens a window
+# and prints "progress <0..1> <text>" lines. When the game in this folder
+# was already built from the same sources and the same default.xbe it
+# prints "progress 1 Already built" and stops.
 #
-# --play runs game/build/punisher_recomp with:
+# --play runs game/build/punisher_recomp(.exe) with:
 #   - the disc: PUNISHER_ISO, or the extracted folder as PUNISHER_GAME_DIR;
 #   - everything the game writes in one data folder: RECOMPLAUNCHER_DATA
 #     when the launcher sets it, else ~/Library/Application Support/
-#     punisher-recomp. Saves in hdd/ (PUNISHER_HDD_DIR), the shader cache in
-#     cache/, the log in logs/;
+#     punisher-recomp (%APPDATA%\punisher-recomp on Windows). Saves in hdd/
+#     (PUNISHER_HDD_DIR), the shader cache in cache/, the log in logs/;
 #   - the options in <data>/settings.ini (key=value lines, the launcher's
 #     Settings tab writes them). A variable already set in the environment
 #     wins over the file;
@@ -33,19 +38,35 @@
 #     folder whose name starts with "." or "_" is skipped (turned off).
 #
 # Exit codes (also in recomplauncher.json):
-#   0 ok, 2 bad arguments, 40 wrong copy, 41 the Mac needs something first,
+#   0 ok, 2 bad arguments, 40 wrong copy, 41 the system needs something first,
 #   42 a download failed, 43 the build failed, 44 already running,
 #   45 not built yet, 46 not enough disk space.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-BIN="$ROOT/game/build/punisher_recomp"
 STAMP="$ROOT/game/build/.punisher-build"
 TITLE_ID="54510018"
 NEED_KB=$((4 * 1024 * 1024))            # about 4 GB for the lift and the build
-
-# GUI apps start with a bare PATH; the build tools live in Homebrew's.
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) WIN=1 ;;
+    *) WIN=0 ;;
+esac
+if [ "$WIN" = 1 ]; then
+    BIN="$ROOT/game/build/punisher_recomp.exe"
+    MACHINE="your PC"
+    # The launcher's paths are Windows paths (C:\...); the scripts want /c/...
+    [ -n "${TMPDIR:-}" ] && TMPDIR="$(cygpath -u "$TMPDIR")" && export TMPDIR
+else
+    BIN="$ROOT/game/build/punisher_recomp"
+    MACHINE="your Mac"
+    # GUI apps start with a bare PATH; the build tools live in Homebrew's.
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+fi
+# shasum comes with Perl, which MSYS2's base may not have.
+SHA1=shasum; command -v shasum >/dev/null 2>&1 || SHA1=sha1sum
+winpath() {     # a path as the game takes it: C:\... on Windows
+    if [ "$WIN" = 1 ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+}
 
 MODE="" GAME=""
 while [ $# -gt 0 ]; do
@@ -60,16 +81,21 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$MODE" ] || { echo "usage: $0 --prepare|--play --game <disc.iso | folder>"; exit 2; }
+[ "$WIN" = 1 ] && [ -n "$GAME" ] && GAME="$(cygpath -u "$GAME")"
 # A full path, since the setup changes folder before it reads the copy again.
 case "$GAME" in
     ""|/*) ;;
     *) [ -e "$GAME" ] && GAME="$(cd "$(dirname "$GAME")" && pwd)/$(basename "$GAME")" ;;
 esac
 
-DATA="${RECOMPLAUNCHER_DATA:-$HOME/Library/Application Support/punisher-recomp}"
+if [ "$WIN" = 1 ]; then
+    DATA="$(cygpath -u "${RECOMPLAUNCHER_DATA:-$APPDATA\punisher-recomp}")"
+else
+    DATA="${RECOMPLAUNCHER_DATA:-$HOME/Library/Application Support/punisher-recomp}"
+fi
 mkdir -p "$DATA/logs" "$DATA/hdd" "$DATA/cache" "$DATA/mods"
 
-LAST=0
+LAST="${PUNISHER_PROGRESS_FROM:-0}"   # punisher.ps1 has shown up to here
 progress() {    # progress <0..1> <text>; never goes back
     if LC_ALL=C awk -v a="$1" -v b="$LAST" 'BEGIN { exit !(a + 0 >= b + 0) }'; then LAST="$1"; fi
     echo "progress $LAST ${*:2}"
@@ -159,7 +185,7 @@ mod_list() {
     done | LC_ALL=C sort
 }
 # Mods are other people's files, so only real folders and real files are
-# taken from them: a symlink inside a mod could point anywhere on the Mac,
+# taken from them: a symlink inside a mod could point anywhere on the disk,
 # and following one -- or a folder a symlink stands in for -- would have the
 # overlay link or create things outside $DATA/cache/gamedir. Names are read
 # NUL-separated, so no file name can split into two paths.
@@ -174,6 +200,17 @@ inside_overlay() {    # inside_overlay <path>: no part of it below <into> is a s
     done
     return 0
 }
+link_file() {         # link_file <file> <link>
+    if [ "$WIN" = 1 ]; then
+        # MSYS2's ln -s copies, so a hard link (same drive) or a copy. The
+        # old name goes first: copying onto a hard link would write into the
+        # file it shares, the disc's own.
+        rm -f "$2"
+        ln "$1" "$2" 2>/dev/null || cp "$1" "$2"
+    else
+        ln -sfn "$1" "$2"
+    fi
+}
 link_tree() {         # link_tree <from> <into>: mirror folders, link files
     local from="$1" into="$2" rel
     (cd "$from" && find . -type d -print0) | while IFS= read -r -d '' rel; do
@@ -186,7 +223,7 @@ link_tree() {         # link_tree <from> <into>: mirror folders, link files
         case "$(printf '%s' "$rel" | tr '[:upper:]' '[:lower:]')" in default.xbe) continue ;; esac
         inside_overlay "$into" "$(dirname "$rel")" || { echo "[MODS] skipped $from/$rel (a link in the way)" >&2; continue; }
         [ -d "$into/$rel" ] && [ ! -L "$into/$rel" ] && { echo "[MODS] skipped $from/$rel (a folder there)" >&2; continue; }
-        ln -sfn "$from/$rel" "$into/$rel"
+        link_file "$from/$rel" "$into/$rel"
     done
 }
 # ── Brazilian Portuguese: built from the player's own disc ──────────────
@@ -197,7 +234,7 @@ link_tree() {         # link_tree <from> <into>: mirror folders, link files
 PTBR="$DATA/cache/pt-br"
 ptbr_want() {
     { cat "$ROOT/scripts/build_ptbr_mod.py" "$ROOT"/mods/pt-br/*.json 2>/dev/null
-      echo "$GAME"; ls -lnd "$GAME" 2>/dev/null | awk '{ print $5 }'; } | shasum | cut -c1-40
+      echo "$GAME"; ls -lnd "$GAME" 2>/dev/null | awk '{ print $5 }'; } | $SHA1 | cut -c1-40
 }
 ptbr_build() {      # ptbr_build: 0 when the overlay is there and current
     local want; want="$(ptbr_want)"
@@ -228,14 +265,26 @@ game_dir_with_mods() {    # game_dir_with_mods <base dir> <copy whole base?>
     mods="$({ lang_overlay; mod_list; } | sed '/^$/d')"
     if [ -z "$mods" ]; then rm -rf "$over"; echo "$base"; return; fi
     rm -rf "$over"; mkdir -p "$over"
-    if [ "$whole" = 1 ]; then
+    if [ "$whole" = 1 ] && [ "$WIN" = 1 ]; then
+        # The whole disc, hard-linked in one go: a process per file is slow
+        # in MSYS2. Another drive can't hold hard links: then one at a time.
+        cp -al "$base/." "$over/" 2>/dev/null \
+            || { rm -rf "$over"; mkdir -p "$over"; link_tree "$base" "$over"; }
+    elif [ "$whole" = 1 ]; then
         link_tree "$base" "$over"
     elif [ -f "$base/gamecontrollerdb.txt" ]; then
-        ln -sfn "$base/gamecontrollerdb.txt" "$over/gamecontrollerdb.txt"
+        link_file "$base/gamecontrollerdb.txt" "$over/gamecontrollerdb.txt"
     fi
-    ln -sfn "$base/default.xbe" "$over/default.xbe"
+    link_file "$base/default.xbe" "$over/default.xbe"
     while IFS= read -r m; do
-        link_tree "$m" "$over"; n=$((n + 1))
+        # The Portuguese overlay is ours, made by ptbr_build: on Windows it is
+        # hard-linked in one go too (-f: over the disc's own files).
+        if [ "$WIN" = 1 ] && [ "$m" = "$PTBR" ] && cp -alf "$m/." "$over/" 2>/dev/null; then
+            rm -f "$over/.punisher-ptbr"
+        else
+            link_tree "$m" "$over"
+        fi
+        n=$((n + 1))
         echo "[MODS] $(basename "$m")" >&2
     done <<< "$mods"
     echo "[MODS] $n mod(s) over the disc in $over" >&2
@@ -245,7 +294,11 @@ game_dir_with_mods() {    # game_dir_with_mods <base dir> <copy whole base?>
 # ── Play ─────────────────────────────────────────────────────────────────
 play() {
     [ -x "$BIN" ] || fail 45 "The game isn't built yet. Set it up again on the game's page (the first build takes 10 to 30 minutes)."
-    if pgrep -f -- "$(printf '%s' "$BIN" | sed 's/[][\.*^$(){}+?|]/\\&/g')" >/dev/null 2>&1; then
+    if [ "$WIN" = 1 ]; then
+        if tasklist //FI "IMAGENAME eq punisher_recomp.exe" //FO CSV //NH 2>/dev/null | grep -qi '"punisher_recomp.exe"'; then
+            fail 44 "The Punisher is already running. Close it, then try again."
+        fi
+    elif pgrep -f -- "$(printf '%s' "$BIN" | sed 's/[][\.*^$(){}+?|]/\\&/g')" >/dev/null 2>&1; then
         fail 44 "The Punisher is already running. Close it, then try again."
     fi
     if [ -d "$DATA/.prepare.lock" ]; then
@@ -257,15 +310,21 @@ play() {
     if [ "$KIND" = folder ]; then
         dir="$(game_dir_with_mods "$(cd "$GAME" && pwd)" 1)"
         unset PUNISHER_ISO
+    elif [ "$WIN" = 1 ]; then
+        # The disc as the setup extracted it: no .iso reader on Windows.
+        [ -f "$ROOT/game_files/.punisher-extract" ] || fail 45 "The game isn't built yet. Set it up again on the game's page."
+        dir="$(game_dir_with_mods "$ROOT/game_files" 1)"
+        unset PUNISHER_ISO
     else
         [ -f "$ROOT/game_files/default.xbe" ] || fail 45 "The game isn't built yet. Set it up again on the game's page."
         dir="$(game_dir_with_mods "$ROOT/game_files" 0)"
         export PUNISHER_ISO="$GAME"
     fi
-    export PUNISHER_GAME_DIR="$dir"
-    export PUNISHER_HDD_DIR="$DATA/hdd"
-    export JSRF_SAVE_DIR="$DATA/cache"         # the shader cache: <this>/shaders
-    [ -f "$DATA/gamecontrollerdb.txt" ] && setenv_default PUNISHER_CONTROLLER_DB "$DATA/gamecontrollerdb.txt"
+    mkdir -p "$DATA/cache/shaders"
+    export PUNISHER_GAME_DIR="$(winpath "$dir")"
+    export PUNISHER_HDD_DIR="$(winpath "$DATA/hdd")"
+    export JSRF_SAVE_DIR="$(winpath "$DATA/cache")"   # the shader cache: <this>/shaders
+    [ -f "$DATA/gamecontrollerdb.txt" ] && setenv_default PUNISHER_CONTROLLER_DB "$(winpath "$DATA/gamecontrollerdb.txt")"
     # The same defaults as scripts/run_mac.sh.
     setenv_default RECOMP_AC97_READY 1
     setenv_default RECOMP_VBLANK paced
@@ -275,6 +334,13 @@ play() {
     # The last two sessions' logs: game.log and game.1.log.
     [ -f "$DATA/logs/game.log" ] && mv -f "$DATA/logs/game.log" "$DATA/logs/game.1.log"
     cd "$ROOT" || exit 1
+    if [ "$WIN" = 1 ]; then
+        # The Windows host opens its own log (stdout and stderr go there) in
+        # its data folder: point both at this one.
+        export PUNISHER_DATA_DIR="$(winpath "$DATA")"
+        export PUNISHER_LOG="$(winpath "$DATA/logs/game.log")"
+        exec "$BIN" > /dev/null 2>&1
+    fi
     exec "$BIN" > "$DATA/logs/game.log" 2>&1
 }
 
@@ -295,7 +361,7 @@ take_lock() {
 source_hash() {     # what the build is made from, besides the disc
     (cd "$ROOT" && find game/CMakeLists.txt game/src scripts patches -type f \
         ! -path 'game/src/recomp/gen/*' ! -name '.DS_Store' 2>/dev/null \
-        | LC_ALL=C sort | xargs shasum 2>/dev/null | shasum | cut -c1-40)
+        | LC_ALL=C sort | xargs $SHA1 2>/dev/null | $SHA1 | cut -c1-40)
 }
 
 # run_step <from> <to> <text> <cmd...>: output to setup.log; progress for
@@ -347,7 +413,7 @@ need_tools() {
 
 prepare() {
     SETUP_LOG="$DATA/logs/setup.log"
-    : > "$SETUP_LOG"
+    [ "${PUNISHER_SETUP_APPEND:-0}" = 1 ] || : > "$SETUP_LOG"
     take_lock
     progress 0 "Checking your copy"
     check_copy
@@ -363,24 +429,34 @@ prepare() {
     if [ "$KIND" = folder ]; then
         cp "$GAME/default.xbe" "$xbe"
     else
-        need_clt            # extract_xbe.py needs Python, which comes with them
+        [ "$WIN" = 1 ] || need_clt     # extract_xbe.py needs Python, which comes with them
         python3 "$ROOT/scripts/extract_xbe.py" "$GAME" "$tmp" >> "$SETUP_LOG" 2>&1 \
             || wrong_copy "Couldn't read default.xbe from that disc image. Pick your own dump of The Punisher (USA) again."
     fi
     local tid; tid="$(xbe_title_id "$xbe")" || tid="?"
     [ "$tid" = "$TITLE_ID" ] || wrong_copy "That's not The Punisher (USA): its title ID is $tid, this port needs $TITLE_ID. Pick your own disc image of The Punisher (USA)."
 
-    local want; want="$(source_hash) $(shasum "$xbe" | cut -c1-40)"
+    local want; want="$(source_hash) $($SHA1 "$xbe" | cut -c1-40)"
     if [ -x "$BIN" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$want" ]; then
         rm -rf "$tmp"
         progress 1 "Already built"
         exit 0
     fi
 
-    need_tools
+    # The disc's files as the game reads them on Windows: extracted again
+    # only for another copy of the game.
+    local extract_want="" need_kb="$NEED_KB" need_gb=4
+    if [ "$WIN" = 1 ] && [ "$KIND" = iso ]; then
+        extract_want="$($SHA1 "$xbe" | cut -c1-40) $GAME $(ls -lnd "$GAME" | awk '{ print $5 }')"
+        if [ "$(cat "$ROOT/game_files/.punisher-extract" 2>/dev/null)" != "$extract_want" ]; then
+            need_kb=$((need_kb + 3 * 1024 * 1024)); need_gb=7
+        fi
+    fi
+
+    [ "$WIN" = 1 ] || need_tools
     local avail; avail="$(df -k "$ROOT" | awk 'NR == 2 { print $4 }')"
-    if [ -n "$avail" ] && [ "$avail" -lt "$NEED_KB" ] && [ ! -d "$ROOT/game/src/recomp/gen" ]; then
-        fail 46 "There isn't enough free disk space: the build needs about 4 GB. Free some up, then set the game up again."
+    if [ -n "$avail" ] && [ "$avail" -lt "$need_kb" ] && [ ! -d "$ROOT/game/src/recomp/gen" ]; then
+        fail 46 "There isn't enough free disk space: the build needs about $need_gb GB. Free some up, then set the game up again."
     fi
     rm -f "$STAMP"
     cd "$ROOT" || exit 1
@@ -388,7 +464,7 @@ prepare() {
 
     # The toolkit: cloned once, again when the patch changes.
     local tk="$ROOT/third_party/xboxrecomp" patch_sha
-    patch_sha="$(cat patches/*.patch | shasum | cut -c1-40)"
+    patch_sha="$(cat patches/*.patch | $SHA1 | cut -c1-40)"
     if [ -d "$tk" ] && [ "$(cat "$ROOT/third_party/.punisher-patch" 2>/dev/null)" != "$patch_sha" ]; then
         rm -rf "$tk" "$ROOT/game/src/recomp/gen" "$ROOT/game/build"
     fi
@@ -397,7 +473,10 @@ prepare() {
             || fail 42 "Couldn't download the xboxrecomp toolkit from GitHub. Check the internet connection and set the game up again."
         echo "$patch_sha" > "$ROOT/third_party/.punisher-patch"
     fi
-    if [ ! -x "$ROOT/.venv/bin/python" ]; then
+    if [ "$WIN" = 1 ]; then
+        # MSYS2's Python, with its capstone package (punisher.ps1 checked).
+        export PY=python3
+    elif [ ! -x "$ROOT/.venv/bin/python" ]; then
         run_step 0.15 0.20 "Setting up Python (capstone)" bash scripts/rebuild.sh venv \
             || { rm -rf "$ROOT/.venv"; fail 42 "Couldn't set up Python 3.12 with capstone. Check the internet connection and set the game up again; setup.log in the logs folder says why."; }
     fi
@@ -409,6 +488,14 @@ prepare() {
     fi
     if [ "$KIND" = folder ]; then
         cp "$xbe" "$ROOT/game_files/default.xbe"
+    elif [ "$WIN" = 1 ]; then
+        if [ "$(cat "$ROOT/game_files/.punisher-extract" 2>/dev/null)" != "$extract_want" ]; then
+            rm -f "$ROOT/game_files/.punisher-extract"
+            export ISO="$GAME"
+            run_step 0.20 0.22 "Copying the game's files from your disc (about 3 GB)" bash scripts/rebuild.sh extract \
+                || fail 43 "Couldn't read the disc image. setup.log in the logs folder says why."
+            echo "$extract_want" > "$ROOT/game_files/.punisher-extract"
+        fi
     else
         export ISO="$GAME"
         run_step 0.20 0.22 "Reading your disc" bash scripts/rebuild.sh extract \
@@ -417,7 +504,7 @@ prepare() {
     rm -rf "$tmp"
 
     local lift_want lift_stamp="$ROOT/game/src/recomp/gen/.punisher-lift"
-    lift_want="$(cat "$ROOT/game_files/default.xbe" game/src/recomp_manual.c patches/*.patch | shasum | cut -c1-40)"
+    lift_want="$(cat "$ROOT/game_files/default.xbe" game/src/recomp_manual.c patches/*.patch | $SHA1 | cut -c1-40)"
     if [ "$(cat "$lift_stamp" 2>/dev/null)" != "$lift_want" ]; then
         rm -rf "$ROOT/game/src/recomp/gen"
         run_step 0.22 0.35 "Analysing the game's code" bash scripts/rebuild.sh analyse \
@@ -434,10 +521,18 @@ prepare() {
     progress 0.55 "Building the Portuguese text from your disc"
     ptbr_build || echo "== the Portuguese text couldn't be built; logs/pt-br.log says why" >> "$SETUP_LOG"
 
-    export JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
-    run_step 0.55 0.99 "Building the game for your Mac" bash scripts/rebuild.sh build \
+    export JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+    run_step 0.55 0.99 "Building the game for $MACHINE" bash scripts/rebuild.sh build \
         || fail 43 "Building the game failed. Set it up again: it continues where it stopped. setup.log in the logs folder says why."
     [ -x "$BIN" ] || fail 43 "The build finished without making the game. setup.log in the logs folder says why."
+    if [ "$WIN" = 1 ]; then
+        # MSYS2's DLLs beside the game, so it also starts outside MSYS2.
+        # SDL2 is sdl2-compat, which loads SDL3.dll when it starts.
+        local dll
+        for dll in $(ldd "$BIN" | awk '$3 ~ "^/ucrt64/" { print $3 }') /ucrt64/bin/SDL3.dll; do
+            [ -f "$dll" ] && cp -f "$dll" "$(dirname "$BIN")/"
+        done
+    fi
     echo "$want" > "$STAMP"
     progress 1 "Ready to play"
 }

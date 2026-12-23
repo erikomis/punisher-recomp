@@ -64,9 +64,13 @@ the port, builds it from your own disc and starts it:
 2. Pick your disc image (`.iso`: an XISO or a full dump of the USA disc) or a
    folder with the disc's files. The launcher checks it and, for the known
    USA XISO, shows it as verified.
-3. Setup builds the game on your Mac, once: 10 to 30 minutes and about 4 GB.
-   macOS may ask to install Apple's Command Line Tools; CMake, SDL2, OpenSSL
-   and Python 3.12 are installed with Homebrew.
+3. Setup builds the game on your computer, once: 10 to 30 minutes and about
+   4 GB. On a Mac, macOS may ask to install Apple's Command Line Tools; CMake,
+   SDL2, OpenSSL and Python 3.12 are installed with Homebrew. On Windows the
+   compiler, CMake, SDL2, Vulkan and Python come from MSYS2: setup downloads
+   its own copy the first time into `C:\punisher-recomp-tools` (about
+   1.5 GB, an MSYS2 you already have is never changed) and copies the
+   disc's files next to the game (about 3 GB).
 4. Press Play. Language (English or Brazilian Portuguese), resolution,
    window, V-Sync, MSAA, SMAA, texture filtering and sound are on the game's
    Settings tab. Portuguese is built from your disc the first time you play
@@ -74,12 +78,20 @@ the port, builds it from your own disc and starts it:
    session, and mods from [GameBanana](https://gamebanana.com/games/14461)
    install from its Mods tab.
 
-The launcher only runs [`punisher.sh`](punisher.sh), as described in
-[`recomplauncher.json`](recomplauncher.json). It works the same by hand:
+The launcher only runs [`punisher.sh`](punisher.sh) on a Mac and
+[`punisher.cmd`](punisher.cmd) on Windows, as described in
+[`recomplauncher.json`](recomplauncher.json). `punisher.cmd` finds or
+installs MSYS2 ([`scripts/windows/punisher.ps1`](scripts/windows/punisher.ps1))
+and runs the same `punisher.sh` in it. They work the same by hand:
 
 ```sh
 ./punisher.sh --prepare --game "/path/to/Punisher, The (USA).iso"   # build once
 ./punisher.sh --play    --game "/path/to/Punisher, The (USA).iso"   # play
+```
+
+```bat
+punisher.cmd --prepare --game "D:\Games\Punisher, The (USA).iso"
+punisher.cmd --play    --game "D:\Games\Punisher, The (USA).iso"
 ```
 
 `--prepare` checks the disc (an original Xbox image, title ID `54510018`),
@@ -88,7 +100,7 @@ built from the same sources and the same `default.xbe`, it stops at once.
 
 `--play` keeps everything the game writes in one data folder: the
 launcher's (`RECOMPLAUNCHER_DATA`), or `~/Library/Application
-Support/punisher-recomp` by hand.
+Support/punisher-recomp` (`%APPDATA%\punisher-recomp` on Windows) by hand.
 
 | In the data folder | What it is |
 |---|---|
@@ -98,9 +110,10 @@ Support/punisher-recomp` by hand.
 | `cache/` | The shader cache, and the disc-plus-mods folder the game reads. |
 | `logs/` | `game.log` (the last session), `game.1.log` and `setup.log`. |
 
-`scripts/package-recomplauncher.sh <version>` makes the release zip,
-`out/punisher-recomp-<version>-macos-arm64.zip`, with `punisher.sh` and
-`recomplauncher.json` at the top and no game data.
+`scripts/package-recomplauncher.sh <version>` makes the release zips,
+`out/punisher-recomp-<version>-macos-arm64.zip` and
+`out/punisher-recomp-<version>-windows-x64.zip`, with `recomplauncher.json`
+and the system's program at the top and no game data.
 
 ## Requirements
 
@@ -272,7 +285,7 @@ These are useful when something looks wrong:
 |---|---|
 | [`game/`](game/) | The port: `main.c` (boot, environment, D3D hooks), the renderer (`src/nv2a_gl`, `src/nv2a_metal`, `src/nv2a_vulkan`), the window hosts (`src/host_window_mac.m`, `src/host_android.c`, `src/host_window_win.c`) and `CMakeLists.txt` |
 | [`patches/`](patches/) | The toolkit patch over xboxrecomp v0.19.0 |
-| [`punisher.sh`](punisher.sh), [`recomplauncher.json`](recomplauncher.json) | The one program RecompLauncher runs (`--prepare` builds, `--play` plays) and the file that tells it how |
+| [`punisher.sh`](punisher.sh), [`punisher.cmd`](punisher.cmd), [`recomplauncher.json`](recomplauncher.json) | What RecompLauncher runs (`--prepare` builds, `--play` plays; `punisher.cmd` runs `punisher.sh` in MSYS2 on Windows) and the file that tells it how |
 | [`scripts/`](scripts/) | `rebuild.sh`, `setup_toolkit.sh`, `extract_xbe.py`, `run_mac.sh`, `package-recomplauncher.sh` |
 | [`installer/`](installer/) | The graphical installer for macOS and Windows (`punisher_installer.py`), opened by the `Instalar The Punisher` files at the top |
 | [`mods/pt-br/`](mods/pt-br/) | The Brazilian Portuguese translation, as text only; the game archives are built from your disc |

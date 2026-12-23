@@ -215,6 +215,16 @@ static int mem_type(uint32_t bits, VkMemoryPropertyFlags want)
     return -1;
 }
 
+/* A type with `want` and none of `avoid`. */
+static int mem_type_without(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid)
+{
+    uint32_t i;
+    for (i = 0; i < g_memp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (g_memp.memoryTypes[i].propertyFlags & want) == want
+            && !(g_memp.memoryTypes[i].propertyFlags & avoid)) return (int)i;
+    return -1;
+}
+
 static int mem_block_new(uint32_t type, VkDeviceSize size, int own)
 {
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -326,7 +336,21 @@ static int buffer_new_ex(VkDeviceSize size, VkBufferUsageFlags usage, int host_r
     if (type < 0)
         type = mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     ai.allocationSize = rq.size; ai.memoryTypeIndex = (uint32_t)type;
-    if (type < 0 || vkAllocateMemory(g_dev, &ai, NULL, mem) != VK_SUCCESS) {
+    if (type >= 0 && vkAllocateMemory(g_dev, &ai, NULL, mem) != VK_SUCCESS) {
+        /* Without Resizable BAR the video memory the CPU can write is one
+         * 256 MB window shared by every program on the PC, and others (a
+         * browser, a launcher, an overlay) may have taken it all: then the
+         * plain system memory the GPU reads over PCIe, a little slower. */
+        int sys = mem_type_without(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        static int said;
+        if (!said++)
+            LOG("no room in the video memory the CPU writes (memory type %d): system memory instead\n", type);
+        type = sys;
+        ai.memoryTypeIndex = (uint32_t)type;
+        if (type >= 0 && vkAllocateMemory(g_dev, &ai, NULL, mem) != VK_SUCCESS) type = -1;
+    }
+    if (type < 0) {
         vkDestroyBuffer(g_dev, *buf, NULL); *buf = VK_NULL_HANDLE; return 0;
     }
     vkBindBufferMemory(g_dev, *buf, *mem, 0);

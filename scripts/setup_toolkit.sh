@@ -27,7 +27,7 @@ else
     echo "applied $(basename "$PATCH")"
 fi
 # MinGW/MSYS2 host fixes (not in the fork yet): GNU ld needs the whole-archive
-# group on Windows too, usleep is POSIX, and RECOMP_FILE_TRACE=0 quiets the
-# per-file [PATH]/[FILE]/[READ] trace.
+# group on Windows too, and usleep is POSIX. (RECOMP_FILE_TRACE=0, which quiets
+# the per-file [PATH]/[FILE]/[READ] trace, is in the fork now, for every host.)
 git -C "$DIR" apply --whitespace=nowarn "$MINGW_PATCH"
 echo "applied $(basename "$MINGW_PATCH")"

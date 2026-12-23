@@ -123,7 +123,7 @@ index 1259d2e..6dd0de8 100644
  NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(ULONG Count, PVOID Objects[], ULONG WaitType, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
  
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..eab80b8 100644
+index 2c61727..f1881f4 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -50,10 +50,18 @@
@@ -145,7 +145,28 @@ index 2c61727..eab80b8 100644
  extern ptrdiff_t g_xbox_mem_offset;
  
  /* Dispatch table lookup (for function pointer args) */
-@@ -2031,6 +2039,60 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+@@ -402,6 +410,20 @@ static long kernel_log_budget(void)
+ /* Some sites logged at a tighter cap than the rest; keep them proportional. */
+ #define KERNEL_LOG_ON_HALF() (g_kernel_call_count <= kernel_log_budget() / 2)
+ 
++/* The per-file trace: one [PATH] line per translation, a [FILE] line per
++ * successful open and a [READ] line (with the first bytes) per read. Useful
++ * in a bring-up, and thousands of lines a second while a level streams.
++ * RECOMP_FILE_TRACE=0 silences those three; failed opens keep printing. */
++static int file_trace_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *v = getenv("RECOMP_FILE_TRACE");
++        on = !(v && *v && strtol(v, NULL, 0) == 0);
++    }
++    return on;
++}
++
+ /* Read Xbox stack arg as uint32_t.
+  * After kernel_thunk_dispatch pops the dummy return address (g_esp += 4),
+  * arg0 is at g_esp+0, arg1 at g_esp+4, etc. */
+@@ -2031,6 +2053,60 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
      return h;
  }
  
@@ -206,7 +227,7 @@ index 2c61727..eab80b8 100644
  /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
  static void bridge_KeSetEvent(void)
  {
-@@ -2079,9 +2141,11 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2079,9 +2155,11 @@ static void bridge_KeWaitForSingleObject(void)
          int type;
          HANDLE ge = ke_guest_event_prepare(object, &type);
          if (ge) {
@@ -218,6 +239,52 @@ index 2c61727..eab80b8 100644
              if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                  BRIDGE_MEM32(object + 4) = 0;
              return;
+@@ -4337,7 +4415,7 @@ static NTSTATUS bridge_create_file_impl(
+             if (name.Buffer)
+                 xbox_missing_note(gpath, status, (uint32_t)access,
+                                   (uint32_t)disposition, (uint32_t)options, 0);
+-        } else if (ntcreate || xbox_missing_verbose())
++        } else if ((ntcreate || xbox_missing_verbose()) && file_trace_on())
+             fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X\n",
+                     gpath, (unsigned)disposition, (unsigned)options,
+                     g_xbox_kernel_caller, status);
+@@ -4859,20 +4937,22 @@ static void bridge_NtReadFile(void)
+          * whatever precedes the file it actually wants, and a read that stops
+          * early looks identical to one that never started -- until you can
+          * see where each one landed. */
+-        if (poff)
+-            fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+-                    g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
+-                    (long long)off.QuadPart, length, got,
+-                    (uint32_t)ios.Status,
+-                    got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
+-                    got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
+-        else
+-            fprintf(stderr, "  [READ] from=0x%08X @seq want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+-                    g_xbox_kernel_caller,
+-                    length, got, (uint32_t)ios.Status,
+-                    got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
+-                    got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
+-        fflush(stderr);
++        if (file_trace_on()) {
++            if (poff)
++                fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
++                        g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
++                        (long long)off.QuadPart, length, got,
++                        (uint32_t)ios.Status,
++                        got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
++                        got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
++            else
++                fprintf(stderr, "  [READ] from=0x%08X @seq want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
++                        g_xbox_kernel_caller,
++                        length, got, (uint32_t)ios.Status,
++                        got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
++                        got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
++            fflush(stderr);
++        }
+     }
+     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
+     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
 index 398ae5e..8fce36a 100644
 --- a/src/kernel/kernel_file.c
@@ -285,6 +352,69 @@ index 38aeeaf..1d4c990 100644
  
  typedef struct {
      uint32_t eax, ecx, edx, ebx, esi, edi, ebp, esp, seh_ebp, eflags;
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index b23dcb9..d5b8863 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -22,6 +22,19 @@
+  * example to print who opened a file). NULL by default. */
+ void (*g_xbox_path_hook)(const char *xbox_path) = NULL;
+ 
++/* [PATH] is printed once per translated path; a title streaming its data
++ * files writes thousands of these lines a second. RECOMP_FILE_TRACE=0
++ * silences the per-file trace; unset keeps the historical output. */
++static int path_trace_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *v = getenv("RECOMP_FILE_TRACE");
++        on = !(v && *v && strtol(v, NULL, 0) == 0);
++    }
++    return on;
++}
++
+ /*
+  * Helper: check if an ANSI string starts with a prefix (case-insensitive).
+  * Returns the number of chars consumed from the prefix, or 0 if no match.
+@@ -599,8 +612,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+     }
+ 
+     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
+-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+-        fflush(stderr);
++        if (path_trace_on()) {
++            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++            fflush(stderr);
++        }
+         return TRUE;
+     }
+ 
+@@ -622,8 +637,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+ translate:
+     if (g_xbox_path_hook)
+         g_xbox_path_hook(xbox_path);
+-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
+-    fflush(stderr);
++    if (path_trace_on()) {
++        fprintf(stderr, "  [PATH] %s\n", xbox_path);
++        fflush(stderr);
++    }
+     {
+         WCHAR remainder_wide[MAX_PATH];
+         MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
+@@ -912,8 +929,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+         if (digit) {
+             snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
+                      s_save_dir, digit);
+-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+-            fflush(stderr);
++            if (path_trace_on()) {
++                fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++                fflush(stderr);
++            }
+             return TRUE;
+         }
+     }
 diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
 index 79a2715..eec7f71 100644
 --- a/src/kernel/kernel_rtl.c

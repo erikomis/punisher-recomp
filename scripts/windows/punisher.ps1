@@ -11,10 +11,12 @@
 #      title ID of its default.xbe (54510018, The Punisher USA);
 #   2. finds an MSYS2 with the compiler and the libraries the build needs:
 #      the one in PUNISHER_MSYS2 when set, else this game's own copy, else
-#      C:\msys64 when it already has every package. Otherwise it unpacks its
-#      own copy into C:\punisher-recomp-tools\msys64 (a pinned MSYS2 base,
-#      checked against its SHA-256) and installs the packages there with
-#      pacman. An MSYS2 the player keeps for other things is never changed;
+#      C:\msys64 when it already has every package and no other user of the
+#      PC can change it. Otherwise it unpacks its own copy into
+#      C:\punisher-recomp-tools\msys64, a folder only this player can change
+#      (a pinned MSYS2 base, checked against its SHA-256) and installs the
+#      packages there with pacman. An MSYS2 the player keeps for other
+#      things is never changed;
 #   3. runs punisher.sh --prepare inside it (toolkit, extract, analyse, lift,
 #      build), which prints the rest of the progress.
 # --play runs punisher.sh --play in the MSYS2 the setup used.
@@ -42,7 +44,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     elseif ($a -eq '--play') { $Mode = 'play' }
     elseif ($a -eq '--game') { $i++; if ($i -lt $args.Count) { $Game = [string]$args[$i] } }
     elseif ($a.StartsWith('--game=')) { $Game = $a.Substring(7) }
-    elseif ($a -eq '-h' -or $a -eq '--help') { Get-Content $PSCommandPath -TotalCount 22; exit 0 }
+    elseif ($a -eq '-h' -or $a -eq '--help') { Get-Content $PSCommandPath -TotalCount 25; exit 0 }
     else { [Console]::Out.WriteLine("unknown argument: $a (see --help)"); exit 2 }
 }
 if (-not $Mode) { [Console]::Out.WriteLine('usage: punisher.cmd --prepare|--play --game <disc.iso | folder>'); exit 2 }
@@ -253,18 +255,88 @@ function Get-Sfx([string]$dst) {
     Move-Item -LiteralPath $part -Destination $dst -Force
 }
 
+# -- Folders only this player can change ------------------------------------
+# A folder made in C:\ inherits "Authenticated Users: Modify", so every other
+# account on the PC could swap bash.exe or the compiler in it, and the setup
+# and Play would then run their program as this player. The build tools are
+# used only from a folder that this player, SYSTEM, Administrators or
+# TrustedInstaller own and that nobody else can write to.
+$script:MeSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$script:TrustedSids = @($script:MeSid, 'S-1-5-18', 'S-1-5-32-544',
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+# Write data, append, write attributes, delete, delete children, change the
+# permissions, take ownership, and the generic write and all.
+$script:WriteMask = [int64](0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor
+    0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)
+
+function Test-PrivateFolder([string]$p) {
+    try { $acl = Get-Acl -LiteralPath $p } catch { return $false }
+    if ($script:TrustedSids -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($r.AccessControlType -ne 'Allow') { continue }
+        $sid = $r.IdentityReference.Value
+        # CREATOR OWNER only matters to someone who can create here.
+        if ($script:TrustedSids -contains $sid -or $sid -eq 'S-1-3-0') { continue }
+        if (([int64]$r.FileSystemRights -band $script:WriteMask) -ne 0) { return $false }
+    }
+    return $true
+}
+
+# An MSYS2 (or the folder around ours) and the folders its programs run from.
+function Test-PrivateTree([string]$root) {
+    foreach ($sub in '', 'msys64', 'usr\bin', 'ucrt64\bin', 'msys64\usr\bin', 'msys64\ucrt64\bin') {
+        $p = if ($sub) { Join-Path $root $sub } else { $root }
+        if ((Test-Path -LiteralPath $p -PathType Container) -and -not (Test-PrivateFolder $p)) {
+            Write-Log "== $p can be changed by other users of this PC"
+            return $false
+        }
+    }
+    return $true
+}
+
+function New-PrivateAcl {
+    $ds = New-Object Security.AccessControl.DirectorySecurity
+    $ds.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $script:MeSid, 'S-1-5-18', 'S-1-5-32-544') {
+        $ds.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier($sid)), 'FullControl',
+            'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    $ds.SetOwner((New-Object Security.Principal.SecurityIdentifier($script:MeSid)))
+    return $ds
+}
+
+# <p> as a folder only this player can change: made with that ACL in one
+# step, or, when an earlier setup of ours made it open, closed (the ACL is
+# passed on to what is inside). Someone else's folder is never used.
+function Use-PrivateFolder([string]$p) {
+    try {
+        if (-not (Test-Path -LiteralPath $p)) {
+            [IO.Directory]::CreateDirectory($p, (New-PrivateAcl)) | Out-Null
+        } elseif (-not (Test-PrivateTree $p) -and
+                  (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $script:MeSid) {
+            Write-Log "== $p was made by an earlier setup open to other users: closing it"
+            (Get-Item -LiteralPath $p).SetAccessControl((New-PrivateAcl))
+        }
+        return (Test-PrivateTree $p)
+    } catch {
+        Write-Log "== $p can't be made private: $_"
+        return $false
+    }
+}
+
 # This game's own MSYS2. The base unpacks into <parent>\msys64, so the parent
 # is a folder of ours: with C:\ as the parent it would write over C:\msys64.
-# No spaces in the path, which some build tools trip over.
+# No spaces in the path, which some build tools trip over; when C:\ can't
+# hold a private folder of ours, the user's own AppData\Local.
 function Get-OwnMsys {
     $parent = Join-Path $env:SystemDrive 'punisher-recomp-tools'
-    try {
-        New-Item -ItemType Directory -Force $parent | Out-Null
-        $probe = Join-Path $parent '.write-test'
-        [IO.File]::WriteAllText($probe, 'ok'); Remove-Item -LiteralPath $probe -Force
-    } catch {
+    if (-not (Use-PrivateFolder $parent)) {
+        Write-Log "== not using ${parent}, so the build tools go in the user's AppData\Local instead"
         $parent = Join-Path $env:LOCALAPPDATA 'punisher-recomp-tools'
-        New-Item -ItemType Directory -Force $parent | Out-Null
+        if (-not (Use-PrivateFolder $parent)) {
+            Stop-Setup 41 "Couldn't make a folder for the build tools that only you can change ($parent). setup.log in the logs folder says why."
+        }
     }
     return (Join-Path $parent 'msys64')
 }
@@ -327,6 +399,8 @@ function Select-Msys {
         if (-not (Test-MsysReady $env:PUNISHER_MSYS2)) {
             Stop-Setup 41 "PUNISHER_MSYS2 is $env:PUNISHER_MSYS2, but that MSYS2 lacks the build tools (scripts/windows/msys.sh lists them). Install them, or unset PUNISHER_MSYS2."
         }
+        # Picked by hand: used as it is, with a note when others can change it.
+        Test-PrivateTree $env:PUNISHER_MSYS2 | Out-Null
         return $env:PUNISHER_MSYS2
     }
     $own = Get-OwnMsys
@@ -334,8 +408,11 @@ function Select-Msys {
         if (-not (Test-MsysReady $own)) { Install-OwnMsys $own }
         return $own
     }
+    # An MSYS2 the player installed: C:\msys64 inherits C:\'s "Authenticated
+    # Users: Modify" unless its permissions were tightened, so most often
+    # this game's own copy is set up instead.
     $sys = Join-Path $env:SystemDrive 'msys64'
-    if (Test-MsysReady $sys) { return $sys }
+    if ((Test-PrivateTree $sys) -and (Test-MsysReady $sys)) { return $sys }
     Install-OwnMsys $own
     return $own
 }
@@ -378,6 +455,10 @@ if ($Mode -eq 'play') {
     if (Test-Path -LiteralPath $MsysFile) { $m = (Get-Content -LiteralPath $MsysFile -TotalCount 1).Trim() }
     if (-not $m -or -not (Test-Path -LiteralPath (Get-Bash $m))) {
         Say "The game isn't built yet. Set it up again on the game's page (the first build takes 10 to 30 minutes)."
+        exit 45
+    }
+    if ($m -ne $env:PUNISHER_MSYS2 -and -not (Test-PrivateTree $m)) {
+        Say "The build tools in $m can be changed by other users of this PC, so they aren't run. Set the game up again on the game's page: it moves them to a folder only you can change."
         exit 45
     }
     Invoke-Punisher $m

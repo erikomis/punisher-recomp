@@ -85,8 +85,8 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-#if !defined(_WIN32)
-#  include <unistd.h>
+#if !defined(_WIN32) || defined(__MINGW32__)
+#  include <unistd.h>    /* truncate(), which MinGW has too */
 #endif
 #include <pthread.h>
 

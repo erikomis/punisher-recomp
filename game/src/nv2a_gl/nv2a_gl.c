@@ -5214,43 +5214,130 @@ typedef struct {
     uint8_t  type, size, idx;
 } VtxLive;
 
+/* One attribute of one vertex, from the console's format into four floats. */
+static inline void vtx_attr(const uint8_t *p, uint32_t type, uint32_t sz, float *o)
+{
+    uint32_t c;
+    o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
+    switch (type) {
+    case 0:   /* D3DCOLOR: one dword, B,G,R,A in memory order */
+        o[0] = p[2] * (1.0f / 255.0f); o[1] = p[1] * (1.0f / 255.0f);
+        o[2] = p[0] * (1.0f / 255.0f); o[3] = p[3] * (1.0f / 255.0f);
+        break;
+    case 1:   /* signed short, normalised */
+        for (c = 0; c < sz; c++)
+            o[c] = ((const int16_t *)p)[c] * (1.0f / 32767.0f);
+        break;
+    case 2:   /* float */
+        for (c = 0; c < sz; c++) o[c] = ((const float *)p)[c];
+        break;
+    case 4:   /* unsigned byte, normalised, RGBA order */
+        for (c = 0; c < sz; c++) o[c] = p[c] * (1.0f / 255.0f);
+        break;
+    case 5:   /* signed short, not normalised */
+        for (c = 0; c < sz; c++) o[c] = (float)((const int16_t *)p)[c];
+        break;
+    case 6: { /* packed 11/11/10, signed and normalised */
+        uint32_t v = *(const uint32_t *)p;
+        o[0] = ((int32_t)(v << 21) >> 21) * (1.0f / 1023.0f);
+        o[1] = ((int32_t)(v << 10) >> 21) * (1.0f / 1023.0f);
+        o[2] = ((int32_t)(v)       >> 22) * (1.0f / 511.0f);
+        break;
+    }
+    default: break;
+    }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(VTX_SCALAR)
+#include <arm_neon.h>
+/* NEON (Android and Apple silicon): an attribute in one go instead of a
+ * component at a time. Each lane is the scalar expression -- an exact integer
+ * to float conversion, then the one multiply by the same constant -- so the
+ * floats are bit for bit vtx_attr's, and no read goes past the attribute's
+ * own bytes. Missing components come out 0 (0 times the constant is +0, as
+ * vtx_attr's default) and the fourth 1. Elsewhere, vtx_attr as it was. */
+static inline void vtx_attr_neon(const uint8_t *p, uint32_t type, uint32_t sz, float *o)
+{
+    static const float k_def[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    static const float k_pk[4] = { 1.0f / 1023.0f, 1.0f / 1023.0f, 1.0f / 511.0f, 1.0f };
+    static const int32_t k_pk_l[4] = { 21, 10, 0, 0 }, k_pk_r[4] = { -21, -21, -22, 0 };
+    float32x4_t f;
+    switch (type) {
+    case 0: { /* D3DCOLOR: B,G,R,A in memory, R,G,B,A out */
+        uint32_t w;
+        memcpy(&w, p, 4);
+        uint8x8_t b = vtbl1_u8(vcreate_u8(w), vcreate_u8(0x0706050403000102ull));
+        f = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(b))));
+        vst1q_f32(o, vmulq_n_f32(f, 1.0f / 255.0f));
+        return;
+    }
+    case 2: { /* float: the bits as they are */
+        const float *q = (const float *)p;
+        float32x4_t d = vld1q_f32(k_def);
+        switch (sz) {
+        case 4: f = vld1q_f32(q); break;
+        case 3: f = vld1q_lane_f32(q + 2, vcombine_f32(vld1_f32(q), vget_high_f32(d)), 2); break;
+        case 2: f = vcombine_f32(vld1_f32(q), vget_high_f32(d)); break;
+        case 1: f = vld1q_lane_f32(q, d, 0); break;
+        default: f = d; break;
+        }
+        vst1q_f32(o, f);
+        return;
+    }
+    case 1: case 5: { /* signed short, normalised (1) or not (5) */
+        const int16_t *q = (const int16_t *)p;
+        int16x4_t s = vdup_n_s16(0);
+        switch (sz) {
+        case 4: s = vld1_s16(q); break;
+        case 3: s = vld1_lane_s16(q + 2, s, 2); /* fall through */
+        case 2: s = vld1_lane_s16(q + 1, s, 1); /* fall through */
+        case 1: s = vld1_lane_s16(q, s, 0); break;
+        default: break;
+        }
+        f = vcvtq_f32_s32(vmovl_s16(s));
+        if (type == 1) f = vmulq_n_f32(f, 1.0f / 32767.0f);
+        break;
+    }
+    case 4: { /* unsigned byte, normalised, RGBA order */
+        uint8x8_t b = vdup_n_u8(0);
+        switch (sz) {
+        case 4: { uint32_t w; memcpy(&w, p, 4); b = vcreate_u8(w); break; }
+        case 3: b = vld1_lane_u8(p + 2, b, 2); /* fall through */
+        case 2: b = vld1_lane_u8(p + 1, b, 1); /* fall through */
+        case 1: b = vld1_lane_u8(p, b, 0); break;
+        default: break;
+        }
+        f = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(b))));
+        f = vmulq_n_f32(f, 1.0f / 255.0f);
+        break;
+    }
+    case 6: { /* packed 11/11/10: each field shifted to the top, then down signed */
+        uint32_t v;
+        memcpy(&v, p, 4);
+        int32x4_t i = vreinterpretq_s32_u32(vshlq_u32(vdupq_n_u32(v), vld1q_s32(k_pk_l)));
+        f = vmulq_f32(vcvtq_f32_s32(vshlq_s32(i, vld1q_s32(k_pk_r))), vld1q_f32(k_pk));
+        sz = 3;
+        break;
+    }
+    default:
+        vst1q_f32(o, vld1q_f32(k_def));
+        return;
+    }
+    if (sz < 4) f = vsetq_lane_f32(1.0f, f, 3);
+    vst1q_f32(o, f);
+}
+#define VTX_ATTR vtx_attr_neon
+#else
+#define VTX_ATTR vtx_attr
+#endif
+
 /* One vertex, from the console's formats into four floats an attribute. */
 static void vtx_convert(const VtxLive *live, int nlive, uint32_t src_i, float *dst)
 {
     int j;
-    for (j = 0; j < nlive; j++) {
-        const uint8_t *p = live[j].base + (size_t)src_i * live[j].stride;
-        float *o = dst + j * 4;
-        uint32_t c, sz = live[j].size;
-        o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
-        switch (live[j].type) {
-        case 0:   /* D3DCOLOR: one dword, B,G,R,A in memory order */
-            o[0] = p[2] * (1.0f / 255.0f); o[1] = p[1] * (1.0f / 255.0f);
-            o[2] = p[0] * (1.0f / 255.0f); o[3] = p[3] * (1.0f / 255.0f);
-            break;
-        case 1:   /* signed short, normalised */
-            for (c = 0; c < sz; c++)
-                o[c] = ((const int16_t *)p)[c] * (1.0f / 32767.0f);
-            break;
-        case 2:   /* float */
-            for (c = 0; c < sz; c++) o[c] = ((const float *)p)[c];
-            break;
-        case 4:   /* unsigned byte, normalised, RGBA order */
-            for (c = 0; c < sz; c++) o[c] = p[c] * (1.0f / 255.0f);
-            break;
-        case 5:   /* signed short, not normalised */
-            for (c = 0; c < sz; c++) o[c] = (float)((const int16_t *)p)[c];
-            break;
-        case 6: { /* packed 11/11/10, signed and normalised */
-            uint32_t v = *(const uint32_t *)p;
-            o[0] = ((int32_t)(v << 21) >> 21) * (1.0f / 1023.0f);
-            o[1] = ((int32_t)(v << 10) >> 21) * (1.0f / 1023.0f);
-            o[2] = ((int32_t)(v)       >> 22) * (1.0f / 511.0f);
-            break;
-        }
-        default: break;
-        }
-    }
+    for (j = 0; j < nlive; j++)
+        VTX_ATTR(live[j].base + (size_t)src_i * live[j].stride, live[j].type,
+                 live[j].size, dst + j * 4);
 }
 
 /* The bytes of one vertex that vtx_convert reads for an attribute. */

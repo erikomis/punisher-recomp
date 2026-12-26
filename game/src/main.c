@@ -26,6 +26,8 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 #if !defined(__APPLE__) && !defined(_WIN32)
 #include <ucontext.h>   /* Darwin: <signal.h> already has ucontext_t */
@@ -282,6 +284,35 @@ static int load_file(const char *path, void **out, size_t *out_size)
     *out_size = (size_t)size;
     return 1;
 }
+
+#if !defined(_WIN32)
+/* load_file for a file that is only in the mounted disc image. */
+static int load_iso_file(const char *path, void **out, size_t *out_size)
+{
+    struct stat st;
+    void *data;
+    size_t got = 0;
+    int fd;
+
+    if (!xiso_vfs_mounted() || (fd = xiso_open(path, O_RDONLY)) < 0)
+        return 0;
+    if (xiso_fstat(fd, &st) != 0 || st.st_size <= 0
+            || !(data = malloc((size_t)st.st_size))) {
+        xiso_forget_fd(fd); close(fd);
+        return 0;
+    }
+    while (got < (size_t)st.st_size) {
+        ssize_t n = xiso_read(fd, (char *)data + got, (size_t)st.st_size - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    xiso_forget_fd(fd); close(fd);
+    if (got != (size_t)st.st_size) { free(data); return 0; }
+    *out = data;
+    *out_size = got;
+    return 1;
+}
+#endif
 
 /* ── Pushbuffer kick watchdog ─────────────────────────────────────────────
  *
@@ -577,10 +608,39 @@ static int host_main(void)
 
     install_crash_handler();
 
+#if !defined(_WIN32)
+    /* The toolkit's XISO VFS is POSIX-only. On Windows the disc is extracted
+     * into PUNISHER_GAME_DIR beforehand (see docs/WINDOWS_NOTES.md). Mounted
+     * before default.xbe is read, so the image alone is enough: a phone that
+     * has only punisher.iso in the app's folder used to quit at once. */
+    {
+        const char *iso = getenv("PUNISHER_ISO");
+        struct stat ist;
+        if (iso && *iso && stat(iso, &ist) == 0 && !xiso_vfs_mount(iso, game_dir))
+            fprintf(stderr, "[BOOT] PUNISHER_ISO set but %s could not be mounted\n", iso);
+    }
+#endif
     snprintf(xbe_path, sizeof(xbe_path), "%s/default.xbe", game_dir);
-    if (!load_file(xbe_path, &xbe, &xbe_size)) {
+    if (!load_file(xbe_path, &xbe, &xbe_size)
+#if !defined(_WIN32)
+        && !load_iso_file(xbe_path, &xbe, &xbe_size)
+#endif
+        ) {
         fprintf(stderr, "[FATAL] cannot read %s (set PUNISHER_GAME_DIR)\n",
                 xbe_path);
+#if defined(__ANDROID__)
+        {
+            char msg[1400];
+            snprintf(msg, sizeof msg,
+                     "The game files were not found.\n\n"
+                     "Copy your own disc image of The Punisher (USA), renamed "
+                     "punisher.iso, into this folder:\n%s\n\n"
+                     "Os arquivos do jogo nao foram encontrados. Copie a sua "
+                     "imagem do disco, com o nome punisher.iso, para a pasta acima.",
+                     game_dir);
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "The Punisher", msg, NULL);
+        }
+#endif
         return 1;
     }
     printf("[BOOT] XBE loaded: %zu bytes from %s\n", xbe_size, xbe_path);
@@ -622,15 +682,6 @@ static int host_main(void)
     xbox_OhciInit();
 
     xbox_kernel_init();
-#if !defined(_WIN32)
-    /* The toolkit's XISO VFS is POSIX-only. On Windows the disc is extracted
-     * into PUNISHER_GAME_DIR beforehand (see docs/WINDOWS_NOTES.md). */
-    {
-        const char *iso = getenv("PUNISHER_ISO");
-        if (iso && *iso && !xiso_vfs_mount(iso, game_dir))
-            fprintf(stderr, "[BOOT] PUNISHER_ISO set but %s could not be mounted\n", iso);
-    }
-#endif
     xbox_path_init(game_dir, hdd_dir);
     xbox_kernel_bridge_init();
     g_esp = XBOX_STACK_TOP;

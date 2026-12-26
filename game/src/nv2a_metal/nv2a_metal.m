@@ -858,6 +858,33 @@ static uint32_t mtl_target_snapshot(uint32_t h)
     return g_snap_tex;
 }
 
+/* One target's colour into another's: the title's surface-to-surface blit.
+ * Both passes end first, as for a snapshot. */
+static void mtl_target_copy(uint32_t sh, uint32_t sx, uint32_t sy,
+                            uint32_t dh, uint32_t dx, uint32_t dy,
+                            uint32_t w, uint32_t h)
+{
+    MtlRT *s, *d;
+    id<MTLBlitCommandEncoder> bl;
+    if (!rt_ok(sh) || !rt_ok(dh) || sh == dh || !w || !h) return;
+    s = &g_rt[sh - 1]; d = &g_rt[dh - 1];
+    if (sx >= s->pw || sy >= s->ph || dx >= d->pw || dy >= d->ph) return;
+    if (w > s->pw - sx) w = s->pw - sx;
+    if (h > s->ph - sy) h = s->ph - sy;
+    if (w > d->pw - dx) w = d->pw - dx;
+    if (h > d->ph - dy) h = d->ph - dy;
+    if (sh == g_cur_rt || dh == g_cur_rt) flush_pending_clear();
+    enc_end();
+    frame_begin();
+    bl = [g_cb blitCommandEncoder];
+    [bl copyFromTexture:g_tex[s->color - 1].tex sourceSlice:0 sourceLevel:0
+           sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
+              toTexture:g_tex[d->color - 1].tex destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(dx, dy, 0)];
+    [bl endEncoding];
+    g_n_snapshots++;
+}
+
 /* Colour back, rows bottom-up as glReadPixels gives them; (x, y) from the
  * bottom-left. A target holds row 0 at the top, so the region is turned over
  * on the way in and the rows on the way out. */
@@ -2673,6 +2700,7 @@ static const Nv2aGfx g_metal = {
     mtl_zrev,
     mtl_gpu_ms,
     mtl_tex_new_dxt,            /* DXT as they are, where the GPU takes BC */
+    mtl_target_copy,
 };
 
 const Nv2aGfx *nv2a_gfx_metal(void) { return &g_metal; }

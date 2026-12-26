@@ -71,11 +71,14 @@ typedef struct {
      * coordinates before the combiners see it -- 0 none (never sampled,
      * reads as 0,0,0,1), 1 2D projective, 4 pass-through (the coordinates
      * themselves), 5 clip plane (discard by coordinate sign, per
-     * NV097_SET_SHADER_CLIP_PLANE_MODE), others sampled as 2D here. */
+     * NV097_SET_SHADER_CLIP_PLANE_MODE), 15 / 16 dependent read (the
+     * texture is looked up at an earlier stage's alpha and red, or green
+     * and blue), others sampled as 2D here. */
     uint8_t  tex_mode[4];
     uint8_t  clip_cmp[4];        /* four compare bits per stage: 1 = discard when >= 0 */
     /* BUMPENVMAP (6) / BUMPENVMAP_LUM (7): the earlier stage each one reads
-     * its (du, dv) from, and which channels of each stage's texture the
+     * its (du, dv) from (DPNDNT_AR (15) / DPNDNT_GB (16): its coordinates
+     * from), and which channels of each stage's texture the
      * title marked signed (TEXFILTER bits 28..31: A R G B). */
     uint8_t  bump_src[4];
     uint8_t  tex_signed[4];

@@ -455,6 +455,17 @@ typedef struct Nv2aGfx {
      * formats). NULL where the backend has none. */
     uint32_t (*tex_new_dxt)(uint32_t w, uint32_t h, int dxt, const void *blocks,
                             const Nv2aSampler *s);
+
+    /* Copy a w x h rectangle of one target's colour, as it stands, into
+     * another's: raster pixels, (x, y) from the first row the target holds
+     * (the top one unless rt_bottom_up). The title's surface-to-surface
+     * blit. A multisampled destination takes the copy in its resolved
+     * picture only -- right for one that is sampled and never drawn into,
+     * lost at the next pass on one that is. NULL where the backend has
+     * none. */
+    void     (*target_copy)(uint32_t src_rt, uint32_t sx, uint32_t sy,
+                            uint32_t dst_rt, uint32_t dx, uint32_t dy,
+                            uint32_t w, uint32_t h);
 } Nv2aGfx;
 
 /* The implementations. Each returns NULL where it cannot run (no Metal

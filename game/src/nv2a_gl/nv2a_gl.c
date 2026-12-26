@@ -2945,7 +2945,8 @@ static void psh_sync_textures(void)
            * the way every stage was sampled before it was implemented. */
           if (nobump && (mode == 6 || mode == 7)) mode = 1;
           S.psh.tex_mode[i] = (uint8_t)mode;
-          /* Which earlier stage a BUMPENVMAP stage takes its (du, dv) from:
+          /* Which earlier stage a BUMPENVMAP stage takes its (du, dv) from,
+           * or a DPNDNT_AR / DPNDNT_GB stage its coordinates:
            * stage 1 always from 0; 2 and 3 from SET_SHADER_OTHER_STAGE_INPUT
            * (xemu psh.c, input_tex). */
           S.psh.bump_src[i] = (uint8_t)(i == 2 ? ((S.shader_other_input >> 16) & 1u)
@@ -2974,7 +2975,7 @@ static void psh_sync_textures(void)
     { uint8_t need[4] = { 0, 0, 0, 0 }; int k;
       for (k = 1; k < 4; k++)
           if (S.psh.tex_mode[k] == 6 || S.psh.tex_mode[k] == 7) need[S.psh.bump_src[k]] = 1;
-          else S.psh.bump_src[k] = 0;
+          else if (S.psh.tex_mode[k] != 15 && S.psh.tex_mode[k] != 16) S.psh.bump_src[k] = 0;
       S.psh.bump_src[0] = 0;
       for (k = 0; k < 4; k++)
           S.psh.tex_signed[k] = !need[k] ? 0
@@ -3869,6 +3870,39 @@ static uint8_t tex_aniso(const TexStage *t)
 }
 
 static uint32_t upload_texture_inner(const TexStage *t);
+
+/*
+ * Pictures a surface-to-surface blit put where no render target is: a
+ * texture the title fills with D3D's CopyRects (nv2a_gl_surface_blit, below).
+ *
+ * Kept apart from g_surf on purpose. The Punisher's 640x480 effect texture
+ * and its six 256x256 off-screen targets are one allocation -- the first
+ * target starts at the texture's own address -- and a surface entry at that
+ * address as large as the texture would be taken for that target the next
+ * time the title bound it (surface_sync picks the larger surface at an
+ * address), and shown for the frame (the stall picks the display-sized
+ * surface drawn last). A copy is only ever found by a texture of exactly
+ * its size, and nothing draws into it.
+ */
+#define BLIT_COPIES 4
+static struct {
+    uint32_t offset, w, h;
+    uint32_t rt;          /* the device's render target; 0: slot free */
+    uint32_t serial;      /* allocation holding its memory when copied into */
+    uint32_t last_use;
+} g_blit[BLIT_COPIES];
+
+static int blit_copy_find(uint32_t offset, uint32_t w, uint32_t h)
+{
+    int i;
+    for (i = 0; i < BLIT_COPIES; i++)
+        if (g_blit[i].rt && g_blit[i].offset == offset
+         && g_blit[i].w == w && g_blit[i].h == h
+         && g_blit[i].serial == surf_serial(offset))
+            return i;
+    return -1;
+}
+
 /*
  * The texture for a stage whose address is a surface this backend renders
  * into, or 0 when it is not one.
@@ -3881,15 +3915,28 @@ static uint32_t upload_texture_inner(const TexStage *t);
  * Sampling the surface that is being drawn into is a feedback loop GL leaves
  * undefined; the console reads whatever is there. The surface is copied
  * first and the copy is sampled.
+ *
+ * A texture the title copied a surface into (g_blit) is its copy, unless a
+ * surface of exactly the texture's size is at that address. *slot_out is
+ * then SURF_CACHE or more: a picture kept the way a target is, not a slot.
  */
 static int g_fb_copies;
 static uint32_t surface_texture_for(const TexStage *t, float *sx, float *sy, int *slot_out)
 {
     int i = surface_find(t->offset, t->width, t->height, 1);
-    int linear;
+    int linear = !fmt_is_swz(t->color) && !fmt_is_dxt(t->color);
+    if (i < 0 || g_surf[i].w != t->width || g_surf[i].h != t->height) {
+        int b = blit_copy_find(t->offset, t->width, t->height);
+        if (b >= 0) {
+            if (slot_out) *slot_out = SURF_CACHE + b;
+            *sx = linear ? 1.0f / (float)g_blit[b].w : 1.0f;
+            *sy = linear ? 1.0f / (float)g_blit[b].h : 1.0f;
+            g_blit[b].last_use = ++g_surf_clock;
+            return G->target_texture(g_blit[b].rt);
+        }
+    }
     if (slot_out) *slot_out = i;
     if (i < 0) return 0;
-    linear = !fmt_is_swz(t->color) && !fmt_is_dxt(t->color);
     *sx = linear ? 1.0f / (float)g_surf[i].w : 1.0f;
     *sy = linear ? 1.0f / (float)g_surf[i].h : 1.0f;
     if (i != g_cur_surf) return G->target_texture(g_surf[i].rt);
@@ -3897,6 +3944,137 @@ static uint32_t surface_texture_for(const TexStage *t, float *sx, float *sy, int
         fprintf(stderr, "  [GL] draw %u samples surface %08X while drawing into it:"
                         " sampling a copy\n", S.draws, g_surf[i].offset);
     return G->target_snapshot(g_surf[i].rt);
+}
+
+/*
+ * D3D's CopyRects from one surface to another: NV062 names the two buffers,
+ * NV09F copies a rectangle between them (nv2a_pb_exec.c hands both over as
+ * one call). (sx, sy) and (dx, dy) count from the top-left, in the title's
+ * pixels; bpp is bytes a pixel, dst_pitch the destination's bytes a row.
+ *
+ * Returns 1 when the copy was dealt with here; 0 when the source is not a
+ * surface this backend draws -- its picture is the bytes in guest memory,
+ * and the executor copies those.
+ *
+ * The Punisher keeps a 640x480 texture for its full-screen effects and
+ * copies the back buffer into it every frame of Slaughter mode and of an
+ * interrogation kill, then draws that texture back through a contrast curve
+ * (DPNDNT_GB, nv2a_psh.c). The frame only exists in the render target, so
+ * with the copy dropped the texture was looked up by address, found the
+ * 256x256 target that shares its memory, and the effect drew a blank
+ * screen. The copy is kept in g_blit, where only that texture finds it.
+ *
+ * A copy INTO one of the title's own render targets (this title makes some
+ * between its two display buffers) is still not made, as it never was:
+ * RECOMP_GL_BLIT_TARGETS=1 makes those too. RECOMP_GL_NOBLIT=1: nothing is
+ * copied, as before.
+ */
+int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_pitch,
+                         uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy,
+                         uint32_t w, uint32_t h);
+int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_pitch,
+                         uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy,
+                         uint32_t w, uint32_t h)
+{
+    static int off = -1, targets, said, said_t;
+    int si, di = -1, bi = -1, i;
+    uint32_t sc, ser, srt, sh, drt, dh, dw;
+
+    if (off < 0) {
+        off = getenv("RECOMP_GL_NOBLIT") ? 1 : 0;
+        targets = getenv("RECOMP_GL_BLIT_TARGETS") ? 1 : 0;
+    }
+    if (off || !nv2a_gl_enabled() || g_failed || !g_ready || !G->target_copy) return 0;
+    if (!w || !h || !bpp || src == dst) return 0;
+
+    /* The destination: a surface of the title's as wide as the pitch says
+     * that holds the rectangle (a display buffer), else a picture of its
+     * own, that wide and as tall as the copy. The width has to agree
+     * because an address alone does not say which: a small rectangle copied
+     * into the effect texture would fit the 256x256 target that begins
+     * where the texture does. */
+    ser = surf_serial(dst);
+    dw = dst_pitch / bpp;
+    if (dw < dx + w) dw = dx + w;
+    for (i = 0; i < SURF_CACHE; i++)
+        if (g_surf[i].used && g_surf[i].offset == dst && g_surf[i].serial == ser
+         && g_surf[i].w == dw && g_surf[i].h >= dy + h
+         && (di < 0 || g_surf[i].last_use > g_surf[di].last_use))
+            di = i;
+    if (di >= 0 && !targets) {
+        if (!said_t) {
+            said_t = 1;
+            fprintf(stderr, "  [GL] surface copy %08X -> %08X: into a render target,"
+                            " not made (RECOMP_GL_BLIT_TARGETS=1 makes these)\n", src, dst);
+        }
+        return 1;
+    }
+
+    /* The source: a picture copied earlier that holds the rectangle (the
+     * effect texture, copied back to a display buffer), else the title's
+     * surface at that address. */
+    srt = 0; sh = 0; si = -1;
+    for (i = 0; i < BLIT_COPIES; i++)
+        if (g_blit[i].rt && g_blit[i].offset == src && g_blit[i].serial == surf_serial(src)
+         && sx + w <= g_blit[i].w && sy + h <= g_blit[i].h) {
+            srt = g_blit[i].rt; sh = g_blit[i].h;
+            break;
+        }
+    if (!srt) {
+        si = surface_find(src, 0, 0, 1);
+        if (si < 0 || sx + w > g_surf[si].w || sy + h > g_surf[si].h) return 0;
+        srt = g_surf[si].rt; sh = g_surf[si].h;
+    }
+
+    if (di >= 0) {
+        if (di == si) return 1;
+        drt = g_surf[di].rt; dh = g_surf[di].h;
+    } else {
+        dh = dy + h;
+        if (dw > 4096 || dh > 4096) return 0;
+        for (i = 0; i < BLIT_COPIES; i++)
+            if (g_blit[i].rt && g_blit[i].offset == dst) { bi = i; break; }
+        if (bi < 0) {
+            for (i = 0; i < BLIT_COPIES; i++) {
+                if (!g_blit[i].rt) { bi = i; break; }
+                if (g_blit[i].rt == srt) continue;      /* not the source */
+                if (bi < 0 || g_blit[i].last_use < g_blit[bi].last_use) bi = i;
+            }
+        }
+        /* A picture already at that address is kept while the rectangle
+         * fits it (the same texture, copied into again or in part). */
+        if (g_blit[bi].rt && g_blit[bi].offset == dst && g_blit[bi].serial == ser
+         && g_blit[bi].w == dw && g_blit[bi].h >= dy + h) {
+            dh = g_blit[bi].h;
+        } else if (g_blit[bi].rt) {
+            G->target_free(g_blit[bi].rt);
+            g_blit[bi].rt = 0;
+        }
+        if (!g_blit[bi].rt) {
+            g_blit[bi].rt = G->target_new(dw * gl_scale(), dh * gl_scale());
+            if (!g_blit[bi].rt) return 0;
+            g_blit[bi].offset = dst; g_blit[bi].w = dw; g_blit[bi].h = dh;
+            fprintf(stderr, "  [GL] surface copy: a %ux%u picture for the texture at %08X\n",
+                    dw, dh, dst);
+        }
+        g_blit[bi].serial = ser;
+        g_blit[bi].last_use = ++g_surf_clock;
+        drt = g_blit[bi].rt;
+    }
+
+    sc = gl_scale();
+    if (said < 8) {
+        said++;
+        fprintf(stderr, "  [GL] surface copy %08X %ux%u+%u+%u -> %08X +%u+%u (a %ux%u %s)"
+                        " at draw %u\n", src, w, h, sx, sy, dst, dx, dy, dw, dh,
+                di >= 0 ? "surface" : "picture", S.draws);
+    }
+    if (G->rt_bottom_up) {
+        sy = sh - sy - h;
+        dy = dh - dy - h;
+    }
+    G->target_copy(srt, sx * sc, sy * sc, drt, dx * sc, dy * sc, w * sc, h * sc);
+    return 1;
 }
 
 /* When upload_texture_inner began to make a texture the cache did not have
@@ -12718,7 +12896,8 @@ direct:
             for (i = 0; i < nseen; i++) if (seen[i] == param) { fresh = 0; break; }
             if (fresh && nseen < 16) { seen[nseen++] = param;
                 fprintf(stderr, "  [GL] shader stage program #%d: 0x%05X = stages %u/%u/%u/%u"
-                                " (0 none 1 2D 4 passthru 5 clipplane 6 bumpenv) at draw %u\n",
+                                " (0 none 1 2D 4 passthru 5 clipplane 6 bumpenv"
+                                " 15/16 dependent AR/GB) at draw %u\n",
                         nseen, param, param & 31, (param >> 5) & 31, (param >> 10) & 31,
                         (param >> 15) & 31, S.draws); fflush(stderr); }
         }

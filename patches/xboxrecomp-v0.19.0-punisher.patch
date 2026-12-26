@@ -543,7 +543,7 @@ index 87788ed..7395024 100644
 +
  #endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..1355113 100644
+index fa82d87..47be1ee 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -209,6 +209,14 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
@@ -592,7 +592,7 @@ index fa82d87..1355113 100644
  /* Unhandled methods, ranked. The interesting output is not that something was
   * skipped but which things dominate, because that is the order to implement
   * them in. */
-@@ -777,6 +809,25 @@ static void surface_apply_clip(void)
+@@ -777,6 +809,116 @@ static void surface_apply_clip(void)
  
  /* ---- Render back end (nv2a_backend.h) ------------------------------- */
  
@@ -615,10 +615,101 @@ index fa82d87..1355113 100644
 +uint32_t nv2a_dma_resolve(uint32_t offset);
 +uint32_t nv2a_dma_resolve(uint32_t offset) { return dma_resolve(offset); }
 +
++/* ---- Surface-to-surface copies (D3D's CopyRects) -------------------- *
++ *
++ * XDK D3D copies between two surfaces of one format on the GPU, with the two
++ * 2D classes it binds at start-up: NV062 (context surfaces) on subchannel 3
++ * names the buffers, NV09F (image blit) on subchannel 2 copies a rectangle.
++ * Per call, as CopyRects writes it (The Punisher's D3D, 0x0031E4E0):
++ *
++ *     3:0308  source offset         3:030C  destination offset
++ *     3:0300  format (1 = 8 bit, 4 = 16 bit, 10 = 32 bit)
++ *     3:0304  pitches, destination << 16 | source
++ *   and for each rectangle
++ *     2:0300  y << 16 | x in the source
++ *     2:0304  y << 16 | x in the destination
++ *     2:0308  height << 16 | width        <- the copy happens here
++ *
++ * These were counted as unhandled and dropped, so a title that copies the
++ * frame into a texture -- The Punisher does for every frame of its Slaughter
++ * mode and of an interrogation kill, and draws the copy back through a
++ * filter -- sampled a texture nothing had ever written: a blank screen.
++ *
++ * A GPU front end is offered the copy first, since a surface it draws lives
++ * in its render target and not in guest memory. What it does not take (or
++ * with no front end) is copied in guest memory, row by row.
++ */
++extern int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_pitch,
++                                uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy,
++                                uint32_t w, uint32_t h) __attribute__((weak));
++#define PB_SUBCH_SURFACES2D 3
++#define PB_SUBCH_IMAGEBLIT  2
++static int blit_method(uint32_t subch, uint32_t method, uint32_t param)
++{
++    static uint32_t surf[4];        /* NV062 0x0300..0x030C */
++    static uint32_t point[2];       /* NV09F 0x0300, 0x0304 */
++    static int have_surf;
++    uint32_t bpp, sp, dp, sx, sy, dx, dy, w, h, src, dst, y;
++    uint8_t *mem;
++
++    if (method < 0x0300 || method > 0x030C)
++        return 0;
++    if (subch == PB_SUBCH_SURFACES2D) {
++        surf[(method - 0x0300) / 4] = param;
++        if (method == 0x030C)
++            have_surf = 1;
++        return 1;
++    }
++    if (subch != PB_SUBCH_IMAGEBLIT || method == 0x030C)
++        return 0;
++    if (method != 0x0308) {
++        point[(method - 0x0300) / 4] = param;
++        return 1;
++    }
++    if (!have_surf)
++        return 1;
++    bpp = surf[0] == 1 ? 1 : (surf[0] >= 2 && surf[0] <= 5) ? 2 : 4;
++    sp = surf[1] & 0xFFFFu;  dp = surf[1] >> 16;
++    sx = point[0] & 0xFFFFu; sy = point[0] >> 16;
++    dx = point[1] & 0xFFFFu; dy = point[1] >> 16;
++    w = param & 0xFFFFu;     h = param >> 16;
++    if (!w || !h || !sp || !dp)
++        return 1;
++    {
++        static int said;
++        if (said < 4) {
++            said++;
++            fprintf(stderr, "  [GPU] surface copy %08X +%u+%u -> %08X +%u+%u, %ux%u at %u bytes"
++                            " a pixel, pitch %u -> %u\n",
++                    surf[2], sx, sy, surf[3], dx, dy, w, h, bpp, sp, dp);
++        }
++    }
++    if (pb_gpu_frontend() && nv2a_gl_surface_blit
++        && nv2a_gl_surface_blit(surf[2], surf[3], bpp, dp, sx, sy, dx, dy, w, h))
++        return 1;
++    src = dma_resolve(surf[2]);
++    dst = dma_resolve(surf[3]);
++    {
++        uint64_t sspan = (uint64_t)(h - 1) * sp + (uint64_t)w * bpp;
++        uint64_t dspan = (uint64_t)(h - 1) * dp + (uint64_t)w * bpp;
++        uint64_t s0 = (uint64_t)src + (uint64_t)sy * sp + (uint64_t)sx * bpp;
++        uint64_t d0 = (uint64_t)dst + (uint64_t)dy * dp + (uint64_t)dx * bpp;
++        if (sspan > 0x7FFFFFFFu || dspan > 0x7FFFFFFFu || d0 > 0xFFFFFFFFu
++            || !guest_span_ok(s0, (uint32_t)sspan) || !guest_span_ok(d0, (uint32_t)dspan)
++            || surface_write_refused((uint32_t)d0, (uint32_t)dspan, "copy into"))
++            return 1;
++    }
++    mem = (uint8_t *)xbox_GetMemoryOffset();
++    for (y = 0; y < h; y++)
++        memmove(mem + dst + (size_t)(dy + y) * dp + (size_t)dx * bpp,
++                mem + src + (size_t)(sy + y) * sp + (size_t)sx * bpp, (size_t)w * bpp);
++    return 1;
++}
++
  static const Nv2aBackend *s_backend;
  static void (*s_backend_present_sync)(void);
  
-@@ -898,6 +949,7 @@ static void surface_swizzle_update(void)
+@@ -898,6 +1040,7 @@ static void surface_swizzle_update(void)
  
  static void clear_surface(uint32_t param)
  {
@@ -626,7 +717,7 @@ index fa82d87..1355113 100644
      uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
      uint32_t bpp = surface_bpp();
      uint32_t y, x;
-@@ -3611,6 +3663,7 @@ static void xf_set_viewport(void)
+@@ -3611,6 +3754,7 @@ static void xf_set_viewport(void)
  
  static void raster_batch_program(void)
  {
@@ -634,7 +725,7 @@ index fa82d87..1355113 100644
      uint32_t i, n = s_gpu.idx_count;
  
      if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
-@@ -3757,6 +3810,7 @@ static void raster_batch_program(void)
+@@ -3757,6 +3901,7 @@ static void raster_batch_program(void)
  
  static void raster_batch(void)
  {
@@ -642,7 +733,7 @@ index fa82d87..1355113 100644
      uint32_t i;
      uint32_t before = s_gpu.tris_drawn;
      int textured = 0;
-@@ -3914,7 +3968,10 @@ static void draw_primitive(void)
+@@ -3914,7 +4059,10 @@ static void draw_primitive(void)
      if (!s_gpu.prim || !s_gpu.idx_count)
          return;
      s_gpu.draws++;
@@ -654,7 +745,7 @@ index fa82d87..1355113 100644
          fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
      s_gpu.verts += s_gpu.idx_count;
  
-@@ -4465,7 +4522,7 @@ static int s_exec_inited;
+@@ -4465,7 +4613,7 @@ static int s_exec_inited;
   * setup, the register file, and nv2a_vsh_constant_word. This does the last
   * two, and leaves the word to the dispatcher (returns 0) until the setup has
   * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
@@ -663,7 +754,7 @@ index fa82d87..1355113 100644
  {
      static int on = -1;
  
-@@ -4473,13 +4530,55 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+@@ -4473,13 +4621,55 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
          const char *e = getenv("RECOMP_PB_CONST_FAST");
          on = !(e && e[0] == '0');
      }
@@ -720,7 +811,7 @@ index fa82d87..1355113 100644
  /* A run of one method's words, without the general dispatch: the indices and
   * inline vertices of a draw, most of what a title sends. The same is done with
   * each of them as below. 0: not such a method, nothing done. */
-@@ -4492,6 +4591,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
+@@ -4492,6 +4682,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
                  && method != NV097_INLINE_ARRAY))
          return 0;
      s_reg[method / 4] = p[n - 1];
@@ -735,7 +826,7 @@ index fa82d87..1355113 100644
      if (!s_gpu.prim)
          return 1;
      switch (method) {
-@@ -4518,9 +4625,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4518,9 +4716,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
       * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
       * held 0xFF000000 at times, which put the write outside guest memory). */
@@ -749,7 +840,7 @@ index fa82d87..1355113 100644
          return;
      }
      if (!s_exec_inited) {
-@@ -4574,6 +4685,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4574,6 +4776,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                      param, 10);
      }
@@ -766,7 +857,7 @@ index fa82d87..1355113 100644
      if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
          tex_stage_method(method, param);
          return;
-@@ -4602,7 +4723,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4602,7 +4814,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
       * enter it. So for a mirrored fence the latch carries the mirror's fence
       * bits and the marker's address, which is what a GPU that had consumed
       * everything would report. */
@@ -780,7 +871,17 @@ index fa82d87..1355113 100644
          volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
  
          if (!r)
-@@ -4723,7 +4849,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4620,7 +4837,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         return;
+     }
+     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
+-        note_unhandled(method, param);
++        if (!blit_method(subch, method, param))
++            note_unhandled(method, param);
+         return;
+     }
+     switch (method) {
+@@ -4723,7 +4941,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                      s_gpu.clear_color, 10);
          clear_surface(param);
@@ -792,7 +893,7 @@ index fa82d87..1355113 100644
              zbuf_clear();
          break;
  
-@@ -4799,6 +4928,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4799,6 +5020,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * XDK 3925 needs it: its flips are queued by that handler. */
          if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
              xbox_Nv2aPgraphWaitAck(100);
@@ -801,7 +902,7 @@ index fa82d87..1355113 100644
          if (!nv2a_pb_exec_flip_pacing()) {
              if (!imm_vertex_method(method, param))
                  note_unhandled(method, param);   /* as before the hold */
-@@ -4868,7 +4999,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4868,7 +5091,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              xbox_FramebufferWindowFrameStats(s_gpu.draws - draws_at_flip);
              draws_at_flip = s_gpu.draws;
          }
@@ -810,7 +911,7 @@ index fa82d87..1355113 100644
              extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
              uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
                                                 : s_gpu.color_offset;
-@@ -5049,6 +5180,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -5049,6 +5272,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              if (a->size == 7)                   /* SIZE_3W */
                  a->size = 3;
              a->stride = (param >> 8)  & 0xFF;

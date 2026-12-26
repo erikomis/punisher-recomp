@@ -386,7 +386,8 @@ static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int lang)
          * a stage set to NONE is never sampled and reads as (0,0,0,1);
          * PASSTHRU hands the coordinates through as a colour; CLIPPLANE
          * discards the fragment by the sign of each coordinate and reads
-         * as zero. Everything else is sampled as a 2D texture. */
+         * as zero; DPNDNT_AR / DPNDNT_GB read the texture at two channels
+         * of an earlier stage. Everything else is sampled as a 2D texture. */
         if (ps->tex_mode[i] == 0) {
             sb(&s, "    vec4 r_t%d = vec4(0.0, 0.0, 0.0, 1.0);  // stage NONE\n", i);
         } else if (ps->tex_mode[i] == 4) {
@@ -416,6 +417,28 @@ static int psh_emit(const Nv2aPshState *ps, char *buf, int bufsize, int lang)
             if (ps->tex_mode[i] == 7)
                 sb(&s, "    r_t%d *= clamp(bumpScale%d * r_t%d.r + bumpOffset%d, 0.0, 1.0);\n",
                    i, i, j, i);
+            if (ps->tex_alpha_only[i])
+                sb(&s, "    r_t%d.rgb = vec3(1.0);\n", i);
+        } else if (i >= 1 && ps->tex_bound[i]
+                   && (ps->tex_mode[i] == 15 || ps->tex_mode[i] == 16)) {
+            /* DPNDNT_AR / DPNDNT_GB (D3D's texreg2ar / texreg2gb): this
+             * stage is a lookup table, read at the alpha and red, or the
+             * green and blue, of what an earlier stage sampled -- its own
+             * coordinates are not used at all (xemu psh.c). The pair is
+             * already 0..1, so texScale (texels, for a linear texture)
+             * must not scale it; only its sign and texOff are kept, which
+             * turn a bottom-up surface the right way. The Punisher grades
+             * the whole frame this way in Slaughter mode and in the
+             * interrogation kills (slaughter_mode.xpu, flashbang_screen.xpu):
+             * stage 0 is the frame, stage 1 a 256x1 A8 contrast curve read
+             * at the frame's green. Sampled as a plain 2D stage the curve
+             * was read at the quad's own coordinates instead. */
+            int j = ps->bump_src[i] < i ? ps->bump_src[i] : 0;
+            sb(&s, "    // stage %d: DPNDNT_%s from stage %d\n", i,
+               ps->tex_mode[i] == 15 ? "AR" : "GB", j);
+            sb(&s, "    vec4 r_t%d = NV2A_TEX(tex%d, r_t%d.%s * sign(texScale%d)"
+                   " + texOff%d);\n", i, i, j,
+               ps->tex_mode[i] == 15 ? "ar" : "gb", i, i);
             if (ps->tex_alpha_only[i])
                 sb(&s, "    r_t%d.rgb = vec3(1.0);\n", i);
         } else if (ps->tex_bound[i]) {

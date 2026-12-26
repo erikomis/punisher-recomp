@@ -277,10 +277,13 @@ static int after_present_site(uint32_t ret)
     return 0;
 }
 
+static void debug_slaughter_fx(void);
 void sub_00322C90(void)
 {
     uint32_t dev = host_fence_wait_on() ? MEM32(D3D_DEVICE_PTR) : 0;
     uint32_t entry_esp = g_esp, entry_ret = MEM32(g_esp);
+
+    debug_slaughter_fx();
 
     if (dev && after_present_site(entry_ret) && frame_ahead_on()) {
         uint32_t t = MEM32(g_esp + 4), prev = s_ahead_prev;
@@ -384,6 +387,45 @@ void sub_00322C90(void)
     }
     sub_00322C90_gen();
     __atomic_fetch_sub(&g_d3d_block_depth, 1, __ATOMIC_RELAXED);
+}
+
+/* PUNISHER_DEBUG_SLAUGHTER_FX=<from>:<to> (seconds since the first call): the
+ * Slaughter-mode screen filter forced on over that stretch of a run, the way
+ * the title's own "do_slaughter_effect" console command does it -- the flag
+ * at 0xBA476D, which the frame (sub_0008F4B0) tests once there is a player
+ * (0xBA7A08) and then copies the back buffer into its effect texture and
+ * draws it back through the gradient (sub_00176150). For checking the
+ * renderer's side of the effect without a save inside a mission. Off unless
+ * the variable is set. */
+static void debug_slaughter_fx(void)
+{
+    static int on = -1, state;
+    static double from, to;
+    static struct timespec t0;
+    struct timespec now;
+    double t;
+
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_DEBUG_SLAUGHTER_FX");
+        on = (e && sscanf(e, "%lf:%lf", &from, &to) == 2) ? 1 : 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+    }
+    if (!on) return;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    t = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
+    if (t >= from && t < to) {
+        if (MEM32(0xBA7A08u)) {
+            if (state != 1)
+                fprintf(stderr, "[DEBUG] slaughter filter forced on at %.1f s (player %08X)\n",
+                        t, MEM32(0xBA7A08u));
+            state = 1;
+            MEM8(0xBA476Du) = 1;
+        }
+    } else if (state == 1) {
+        state = 2;
+        MEM8(0xBA476Du) = 0;
+        fprintf(stderr, "[DEBUG] slaughter filter released at %.1f s\n", t);
+    }
 }
 
 /* ── The title's rumble update: a transfer that never completes ──────────────

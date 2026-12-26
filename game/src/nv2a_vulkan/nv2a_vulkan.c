@@ -1394,6 +1394,44 @@ static uint32_t vk_target_snapshot(uint32_t h)
     return g_snap_tex;
 }
 
+/* One target's colour into another's: the title's surface-to-surface blit.
+ * The open pass ends first, as for a snapshot, so a multisampled source is
+ * resolved; the next draw resumes its pass. */
+static void vk_target_copy(uint32_t sh, uint32_t sx, uint32_t sy,
+                           uint32_t dh, uint32_t dx, uint32_t dy,
+                           uint32_t w, uint32_t h)
+{
+    NvkRT *s, *d;
+    NvkTex *src, *dst;
+    VkImageCopy reg;
+    if (!rt_ok(sh) || !rt_ok(dh) || sh == dh || !w || !h) return;
+    s = &g_rt[sh - 1]; d = &g_rt[dh - 1];
+    if (sx >= s->pw || sy >= s->ph || dx >= d->pw || dy >= d->ph) return;
+    if (w > s->pw - sx) w = s->pw - sx;
+    if (h > s->ph - sy) h = s->ph - sy;
+    if (w > d->pw - dx) w = d->pw - dx;
+    if (h > d->ph - dy) h = d->ph - dy;
+    if (sh == g_cur_rt || dh == g_cur_rt) flush_pending_clear();
+    enc_end();
+    frame_begin();
+    if (!g_cb) return;
+    src = &g_tex[s->color - 1];
+    dst = &g_tex[d->color - 1];
+    tex_layout(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    tex_layout(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    memset(&reg, 0, sizeof reg);
+    reg.srcSubresource.aspectMask = reg.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.srcSubresource.layerCount = reg.dstSubresource.layerCount = 1;
+    reg.srcOffset.x = (int32_t)sx; reg.srcOffset.y = (int32_t)sy;
+    reg.dstOffset.x = (int32_t)dx; reg.dstOffset.y = (int32_t)dy;
+    reg.extent.width = w; reg.extent.height = h; reg.extent.depth = 1;
+    vkCmdCopyImage(g_cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    tex_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    tex_layout(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_n_snapshots++;
+}
+
 /* Colour back, rows bottom-up as glReadPixels gives them; (x, y) from the
  * bottom-left. A target holds row 0 at the top, so the region is turned over
  * on the way in and the rows on the way out. */
@@ -3723,6 +3761,7 @@ static const Nv2aGfx g_vulkan = {
     vk_zrev,
     vk_gpu_ms,
     vk_tex_new_dxt,                     /* DXT as they are, where the GPU takes BC */
+    vk_target_copy,
 };
 
 
@@ -3750,7 +3789,8 @@ enum {
 };
 enum {
     S_TARGET_NEW = 1, S_SNAPSHOT, S_TARGET_READ, S_TEX_NEW, S_TEX_READ, S_PROG_NEW, S_REPORT,
-    S_VBUF_NEW, S_CACHE_OPEN, S_SAMPLES, S_ZREV, S_TEX_NEW_DXT, S_VERTICES, S_VBUF_FILL
+    S_VBUF_NEW, S_CACHE_OPEN, S_SAMPLES, S_ZREV, S_TEX_NEW_DXT, S_VERTICES, S_VBUF_FILL,
+    S_TARGET_COPY
 };
 typedef struct {
     int         what;
@@ -3900,6 +3940,9 @@ static void q_do_sync(QSync *y)
     switch (y->what) {
     case S_TARGET_NEW:  y->ret = vk_target_new(y->a, y->b); break;
     case S_SNAPSHOT:    y->ret = vk_target_snapshot(y->a); break;
+    case S_TARGET_COPY: vk_target_copy(y->a, y->c & 0xFFFFu, y->c >> 16, y->b,
+                                       y->d & 0xFFFFu, y->d >> 16,
+                                       (uint32_t)y->i, (uint32_t)y->j); break;
     case S_TARGET_READ: y->ret = (uint32_t)vk_target_read(y->a, y->b, y->c, y->d, (uint32_t)y->i, y->j, y->out); break;
     case S_TEX_NEW:     y->ret = vk_tex_new(y->a, y->b, y->p, (const Nv2aSampler *)y->q); break;
     case S_TEX_NEW_DXT: y->ret = vk_tex_new_dxt(y->a, y->b, y->i, y->p, (const Nv2aSampler *)y->q); break;
@@ -4030,6 +4073,18 @@ static void mt_target_free(uint32_t h) { memset(g_mt_tex_set, 0, sizeof g_mt_tex
 static void mt_target_bind(uint32_t h) { q1(Q_TARGET_BIND, h); q_flush(); }
 static uint32_t mt_target_snapshot(uint32_t h)
 { QSync y; memset(&y, 0, sizeof y); y.what = S_SNAPSHOT; y.a = h; return q_sync(&y); }
+/* In order with the draws either side of it, and waited for like a snapshot:
+ * once a frame at most, in the titles that do it. Positions fit 16 bits (a
+ * target is 4096 x the scale at most, and the scale stops at 8). */
+static void mt_target_copy(uint32_t sh, uint32_t sx, uint32_t sy, uint32_t dh, uint32_t dx, uint32_t dy,
+                           uint32_t w, uint32_t h)
+{
+    QSync y; memset(&y, 0, sizeof y);
+    y.what = S_TARGET_COPY; y.a = sh; y.b = dh; y.c = sx | (sy << 16); y.d = dx | (dy << 16);
+    y.i = (int)w; y.j = (int)h;
+    memset(g_mt_tex_set, 0, sizeof g_mt_tex_set);
+    q_sync(&y);
+}
 static int mt_target_read(uint32_t h, uint32_t x, uint32_t yy, uint32_t w, uint32_t ht, int bgra, void *out)
 {
     QSync y; memset(&y, 0, sizeof y);
@@ -4284,6 +4339,7 @@ static const Nv2aGfx g_vulkan_mt = {
     mt_zrev,
     vk_gpu_ms,
     mt_tex_new_dxt,
+    mt_target_copy,
 };
 
 const Nv2aGfx *nv2a_gfx_vulkan(void)

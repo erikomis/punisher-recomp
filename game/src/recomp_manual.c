@@ -660,15 +660,61 @@ void recomp_icall_not_code_log(uint32_t va)
  * translation for, in place of the bare comment it used to leave. The
  * instruction is still a no-op; this only stops the omission being silent.
  * RECOMP_UNIMPL_TRAP=1 aborts at the first hit, at the guest address of the
- * cause rather than wherever the damage surfaces. */
+ * cause rather than wherever the damage surfaces.
+ *
+ * cli and sti are translated here. The title has three pairs, each around a
+ * few memory accesses with no branch or call between them: 0x003363CD..DE
+ * (an object's fields and the APU's sample counter, read together, on every
+ * frame), 0x001CC8EC..F3 (a code patch) and 0x001CF40D..14 (a GDT entry).
+ * On the console cli keeps out every interrupt, and with it every DPC and
+ * thread switch, until sti. Here that is a raise to HIGH_LEVEL and the lower
+ * back to where the thread was: the kernel's one-CPU gate holds DPCs off and
+ * interrupts posted meanwhile run at the lower, as they run at sti on the
+ * console. Kept per thread, nested, and a stray sti does nothing.
+ * RECOMP_CLI=0 leaves them as no-ops, as before. */
 #include <stdlib.h>
+
+extern unsigned char xbox_KfRaiseIrql(unsigned char new_irql);
+extern void          xbox_KfLowerIrql(unsigned char new_irql);
+#if defined(_MSC_VER)
+#define CLI_TLS __declspec(thread)
+#else
+#define CLI_TLS __thread
+#endif
+static CLI_TLS int           t_cli_depth;
+static CLI_TLS unsigned char t_cli_irql;
+
+static int cli_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RECOMP_CLI"); on = !(e && *e == '0'); }
+    return on;
+}
 
 void recomp_unimpl(const char *text, uint32_t va)
 {
-    static int printed;
-    const char *trap = getenv("RECOMP_UNIMPL_TRAP");
-    int stop = trap && *trap && *trap != '0';
+    static int printed, trap = -1;
+    int stop;
+    int is_cli = text[0] == 'c' && text[1] == 'l' && text[2] == 'i' && !text[3];
+    int is_sti = text[0] == 's' && text[1] == 't' && text[2] == 'i' && !text[3];
 
+    if ((is_cli || is_sti) && cli_on()) {
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[CLI] cli/sti translated: a raise to HIGH_LEVEL until sti "
+                            "(first at 0x%08X; RECOMP_CLI=0 for the old no-op)\n", va);
+        }
+        if (is_cli) {
+            if (t_cli_depth++ == 0) t_cli_irql = xbox_KfRaiseIrql(31 /* HIGH_LEVEL */);
+        } else if (t_cli_depth > 0 && --t_cli_depth == 0) {
+            xbox_KfLowerIrql(t_cli_irql);
+        }
+        return;
+    }
+
+    if (trap < 0) { const char *e = getenv("RECOMP_UNIMPL_TRAP"); trap = e && *e && *e != '0'; }
+    stop = trap;
     if (printed < 50 || stop) {
         printed++;
         fprintf(stderr,

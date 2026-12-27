@@ -566,6 +566,219 @@ void sub_002921A6(void)
     g_seh_ebp = g_ebp;    /* as the lifted epilogue leaves it */
 }
 
+/* ── The camera in widescreen ────────────────────────────────────────────
+ *
+ * sub_001722B0 sets the 3D view up (position in eax; orientation, field of
+ * view in degrees and a flag on the stack, the caller's to pop). From
+ * t = tan(fov * 1.11 / 2) and a = height * pixel aspect / width it scales the
+ * view matrix the title culls with (x by 1/300t, y by 1/300ta, at 0xD43E2C)
+ * and builds the projection D3D gets (sub_00171FB0: m00 = 1/t, m11 = 1/ta).
+ *
+ * The pixel aspect is a global, 0xBA7B9C: 1 on a 4:3 set, and 0.75 on a set
+ * the dashboard calls widescreen (sub_00176ED0, XGetVideoFlags bit 0) -- the
+ * console's own 16:9, the 640x480 frame holding a picture meant to be
+ * stretched. That one keeps the width of the view and cuts its top and bottom
+ * off. The port's widescreen keeps the height and adds to the sides: the
+ * pixel aspect times s (nv2a_wide_squeeze, 0.75 at 16:9) as the console
+ * does, and the field of view opened so that t becomes t/s -- m11 and the y
+ * scale are then what they were, m00 and the x scale s times it. Culling,
+ * picking rays (sub_00171E20) and whatever else reads those globals follow,
+ * as they do on a widescreen console.
+ *
+ * Both are put back after the call, with the field of view the title keeps at
+ * 0x519CCC. A view that is not the whole screen (a clip window, another
+ * target) is the title's and is left alone. With widescreen off this is the
+ * lifted body and nothing else. PUNISHER_WIDE_CAMERA=0: as before. */
+#include <math.h>
+extern void sub_001722B0_gen(void);
+int   nv2a_wide_scene(void);
+float nv2a_wide_squeeze(void);
+
+void sub_001722B0(void)
+{
+    static int on = -1;
+    static unsigned said;
+    const uint32_t sp = g_esp;
+    float fov, eff, wfov, asp, s;
+    double k, t, w;
+
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_WIDE_CAMERA");
+        on = !(e && *e == '0');
+    }
+    if (!on || !nv2a_wide_scene()) {
+        sub_001722B0_gen();
+        return;
+    }
+    s   = nv2a_wide_squeeze();
+    fov = MEMF(sp + 8);
+    asp = MEMF(0xBA7B9Cu);
+    /* The field of view the body will use: with 0xBA7BC4 set it adds 70 and
+     * clamps to 1..179 first. */
+    eff = fov;
+    if (MEM8(0xBA7BC4u)) {
+        eff = fov + 70.0f;
+        if (eff < 1.0f) eff = 1.0f;
+        else if (eff > 179.0f) eff = 179.0f;
+    }
+    k = (double)MEMF(0x381678u) * (double)MEMF(0x38EA84u) * 0.5;   /* degrees to the half angle */
+    t = tan((double)eff * k);
+    w = atan(t / (double)s) / k;
+    wfov = (float)(MEM8(0xBA7BC4u) ? w - 70.0 : w);
+    if (!(s > 0.2f && s < 0.999f) || !(eff > 0.0f) || !((double)eff * k < 1.5)
+        || !(w > 1.0 && w < 179.0)
+        || MEM32(0xD43B68u) != MEM32(0xD43B58u) || MEM32(0xD43B6Cu) != MEM32(0xD43B5Cu)) {
+        if (said < 8) {
+            said++;
+            fprintf(stderr, "[WIDECAM] view left alone: fov %.2f (%.2f), clip %ux%u of %ux%u, "
+                    "squeeze %.3f, from %08X\n", (double)fov, (double)eff,
+                    MEM32(0xD43B68u), MEM32(0xD43B6Cu), MEM32(0xD43B58u), MEM32(0xD43B5Cu),
+                    (double)s, MEM32(sp));
+        }
+        sub_001722B0_gen();
+        return;
+    }
+    if (said < 8) {
+        said++;
+        fprintf(stderr, "[WIDECAM] fov %.2f -> %.2f, pixel aspect %.4f -> %.4f (squeeze %.3f), "
+                "from %08X\n", (double)eff, w, (double)asp, (double)(asp * s), (double)s, MEM32(sp));
+    }
+    MEMF(sp + 8)    = wfov;
+    MEMF(0xBA7B9Cu) = asp * s;
+    sub_001722B0_gen();
+    MEMF(sp + 8)    = fov;
+    MEMF(0xBA7B9Cu) = asp;
+    MEMF(0x519CCCu) = eff;
+}
+
+/* ── The HUD at the screen's edges, in widescreen ────────────────────────
+ *
+ * Widescreen draws every 2D overlay into the middle 4:3 of the wide screen
+ * (the front end squeezes them about the centre, so they keep their shape).
+ * Menus, messages and subtitles are compositions centred on the screen and
+ * belong there. The HUD's corner pieces do not: the health and Slaughter
+ * cluster and the persona at the bottom left, the weapon box at the bottom
+ * right, the score, the timer and the counter at the top, the damage
+ * indicators at the sides (hud.tbl's coordinates, on a 640x480 screen).
+ *
+ * All of the title's 2D goes through one place: the emitters write XYZRHW
+ * vertices (64 bytes each) into a locked dynamic buffer at *0x519E94 and
+ * sub_00179E60 draws the 0x519E88 of them. So the functions that draw those
+ * pieces are wrapped, and a batch submitted from inside one of them that
+ * lies wholly to one side of the screen's centre (by 32 pixels or more) is
+ * marked for the front end: every x plus 16384 for the right edge, plus
+ * 32768 for the left (NV2A_WIDE_MARK_RIGHT / _LEFT in nv2a_gl.c). The draw
+ * reaches the render thread later, and the mark travels in it. There the
+ * mark comes off, the piece is squeezed like any overlay and then carried to
+ * its edge of the wide screen -- as far from it as the piece is from the 4:3
+ * screen's edge on the console -- and its clip rectangle goes with it (the
+ * filled part of the health bar is drawn clipped to the level it stands at).
+ * Text is one batch per glyph, so a string is never judged as a whole: only
+ * where it is drawn from tells a HUD number from a subtitle.
+ *
+ * Everything drawn from anywhere else stays where it was, and with
+ * widescreen off nothing is marked. PUNISHER_WIDE_HUD=0: the HUD in the
+ * middle 4:3, as before. */
+extern void sub_00179E60_gen(void);     /* draws the 2D batch just written */
+extern void sub_0009EFE0_gen(void);     /* health, armour and Slaughter cluster */
+extern void sub_0009E4F0_gen(void);     /* the persona's head and its background */
+extern void sub_000A15E0_gen(void);     /* weapon box: icon, ammunition, reserve */
+extern void sub_000A1B80_gen(void);     /* the same with a human shield held */
+extern void sub_000A1FD0_gen(void);     /* weapon box, third case */
+extern void sub_000A23F0_gen(void);     /* weapon box, fourth case */
+extern void sub_000A09A0_gen(void);     /* combo and score display */
+extern void sub_000979F0_gen(void);     /* countdown timer */
+extern void sub_0008DB60_gen(void);     /* punishment mode counter */
+extern void sub_000A0550_gen(void);     /* damage indicators */
+
+static int s_hud_piece;                 /* inside one of the wrapped functions */
+
+static int wide_hud_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PUNISHER_WIDE_HUD");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+/* Written out one by one: the lifter finds a wrapper by its definition
+ * (tools/recomp/manual_scan.py) and by the _gen declaration above. */
+void sub_0009EFE0(void)
+{
+    s_hud_piece++; sub_0009EFE0_gen(); s_hud_piece--;
+}
+void sub_0009E4F0(void)
+{
+    s_hud_piece++; sub_0009E4F0_gen(); s_hud_piece--;
+}
+void sub_000A15E0(void)
+{
+    s_hud_piece++; sub_000A15E0_gen(); s_hud_piece--;
+}
+void sub_000A1B80(void)
+{
+    s_hud_piece++; sub_000A1B80_gen(); s_hud_piece--;
+}
+void sub_000A1FD0(void)
+{
+    s_hud_piece++; sub_000A1FD0_gen(); s_hud_piece--;
+}
+void sub_000A23F0(void)
+{
+    s_hud_piece++; sub_000A23F0_gen(); s_hud_piece--;
+}
+void sub_000A09A0(void)
+{
+    s_hud_piece++; sub_000A09A0_gen(); s_hud_piece--;
+}
+void sub_000979F0(void)
+{
+    s_hud_piece++; sub_000979F0_gen(); s_hud_piece--;
+}
+void sub_0008DB60(void)
+{
+    s_hud_piece++; sub_0008DB60_gen(); s_hud_piece--;
+}
+void sub_000A0550(void)
+{
+    s_hud_piece++; sub_000A0550_gen(); s_hud_piece--;
+}
+
+void sub_00179E60(void)
+{
+    if (s_hud_piece > 0 && wide_hud_on() && nv2a_wide_scene()) {
+        const uint32_t v = MEM32(0x519E94u), n = MEM32(0x519E88u);
+        const float s = nv2a_wide_squeeze();
+        const float c = 0.5f * (float)MEM32(0xD43B58u);
+        /* XYZRHW, on the whole 640x480 screen, a sane count. */
+        if (v && n >= 3 && n <= 4096 && (MEM32(0x519E8Cu) & 0xEu) == 4u
+            && s > 0.2f && s < 0.999f && MEM32(0xBA7C0Cu) == 0x40u
+            && MEM32(0xD43B58u) == 640u && MEM32(0xD43B5Cu) == 480u) {
+            float lo = 1e30f, hi = -1e30f, d = 0.0f;
+            uint32_t i;
+            for (i = 0; i < n; i++) {
+                float x = MEMF(v + i * 0x40u);
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+            if (lo >= c + 32.0f && hi < 4096.0f)       d = 16384.0f;   /* NV2A_WIDE_MARK_RIGHT */
+            else if (hi <= c - 32.0f && lo > -4096.0f) d = 32768.0f;   /* NV2A_WIDE_MARK_LEFT */
+            if (d != 0.0f)
+                for (i = 0; i < n; i++)
+                    MEMF(v + i * 0x40u) = MEMF(v + i * 0x40u) + d;
+            { static unsigned said;
+              if (said < 24) {
+                  said++;
+                  fprintf(stderr, "[WIDEHUD] %u vertices, x %.1f..%.1f y %.1f: %s\n",
+                          n, (double)lo, (double)hi, (double)MEMF(v + 4u),
+                          d == 16384.0f ? "to the right edge" : d != 0.0f ? "to the left edge" : "left centred"); } }
+        }
+    }
+    sub_00179E60_gen();
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*

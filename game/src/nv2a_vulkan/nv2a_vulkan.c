@@ -1253,7 +1253,8 @@ static uint32_t target_new(uint32_t pw, uint32_t ph, int flat)
                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT, &ct->img, &ct->view, &ct->mem)
         || (ms && !image_new(pw, ph, NVK_RT_FORMAT, 1, g_samples,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                             | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,   /* vk_target_copy */
                              VK_IMAGE_ASPECT_COLOR_BIT, &rt->mscol, &rt->mscolv, &rt->msmem))
         || (!flat && !image_new(pw, ph, g_ds_fmt, 1, ms ? g_samples : 1,
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1429,6 +1430,23 @@ static void vk_target_copy(uint32_t sh, uint32_t sx, uint32_t sy,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
     tex_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     tex_layout(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    /* Both multisampled: the samples too, so the copy is still there after
+     * the destination's next pass, which loads its samples and resolves them
+     * over the picture (a display buffer the title copies a saved frame into
+     * and then draws on -- its loading screen). Every target has the same
+     * number of samples; between passes a sample image is an attachment. */
+    if (s->mscol && d->mscol) {
+        barrier(g_cb, s->mscol, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        barrier(g_cb, d->mscol, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyImage(g_cb, s->mscol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->mscol,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        barrier(g_cb, s->mscol, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        barrier(g_cb, d->mscol, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
     g_n_snapshots++;
 }
 

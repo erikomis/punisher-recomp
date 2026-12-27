@@ -3964,10 +3964,17 @@ static uint32_t surface_texture_for(const TexStage *t, float *sx, float *sy, int
  * 256x256 target that shares its memory, and the effect drew a blank
  * screen. The copy is kept in g_blit, where only that texture finds it.
  *
- * A copy INTO one of the title's own render targets (this title makes some
- * between its two display buffers) is still not made, as it never was:
- * RECOMP_GL_BLIT_TARGETS=1 makes those too. RECOMP_GL_NOBLIT=1: nothing is
- * copied, as before.
+ * A copy INTO one of the title's own render targets is made as well. The
+ * Punisher's loading screen is one: it saves the picture it drew into that
+ * same texture, and at every step of the progress bar copies the texture
+ * into the back buffer, draws the bar over it and flips. With these copies
+ * left out, as they were until 0.3.1, each of the two display buffers kept
+ * whatever it had last held under the bar -- the picture in one and an
+ * older frame in the other -- and the loading screen flickered between the
+ * two at every step. The backend carries a multisampled target's samples
+ * across with the picture (target_copy), or the bar's pass would resolve
+ * the old ones over it. RECOMP_GL_BLIT_TARGETS=0: those are not made, as
+ * before. RECOMP_GL_NOBLIT=1: nothing is copied.
  */
 int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_pitch,
                          uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy,
@@ -3982,7 +3989,7 @@ int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_
 
     if (off < 0) {
         off = getenv("RECOMP_GL_NOBLIT") ? 1 : 0;
-        targets = getenv("RECOMP_GL_BLIT_TARGETS") ? 1 : 0;
+        { const char *t = getenv("RECOMP_GL_BLIT_TARGETS"); targets = !(t && t[0] == '0'); }
     }
     if (off || !nv2a_gl_enabled() || g_failed || !g_ready || !G->target_copy) return 0;
     if (!w || !h || !bpp || src == dst) return 0;
@@ -4005,7 +4012,7 @@ int nv2a_gl_surface_blit(uint32_t src, uint32_t dst, uint32_t bpp, uint32_t dst_
         if (!said_t) {
             said_t = 1;
             fprintf(stderr, "  [GL] surface copy %08X -> %08X: into a render target,"
-                            " not made (RECOMP_GL_BLIT_TARGETS=1 makes these)\n", src, dst);
+                            " not made (RECOMP_GL_BLIT_TARGETS=0)\n", src, dst);
         }
         return 1;
     }
@@ -5235,6 +5242,26 @@ static float g_wide_ext[4];  /* its x and y extent, for the draw log */
  *
  * The sheet is told by its content, not by where it is in memory.
  * RECOMP_WIDE_HUD=0: the HUD in the middle 4:3, as before. */
+/* A title's own mark on a piece of its HUD. A title that knows which of its
+ * flat draws are HUD pieces (its code draws them from known places) says so
+ * in the draw itself, the one thing that reaches this thread in step with it:
+ * every vertex's x plus NV2A_WIDE_MARK_RIGHT for a piece that belongs at the
+ * right edge of a wide screen, plus NV2A_WIDE_MARK_LEFT for the left. Both
+ * are powers of two far past any screen, so the x under them comes back
+ * exact. The draw is squeezed like any overlay and then carried to its edge,
+ * its clip rectangle with it. */
+#define NV2A_WIDE_MARK_RIGHT 16384.0f
+#define NV2A_WIDE_MARK_LEFT  32768.0f
+/* A flat draw on the screen: the whole 640x480 of it, or a part the title
+ * cut out of it with a viewport -- the filled part of a gauge, drawn clipped
+ * to the level it stands at. Left unsqueezed while everything around it was
+ * squeezed, the filling stood beside its own frame. */
+static int wide_flat_screen(void)
+{
+    if (S.clip_w == 640 && S.clip_h == 480) return 1;
+    return g_fbo_w == 640 && g_fbo_h == 480 && S.clip_w && S.clip_h
+        && S.clip_x + S.clip_w <= 640 && S.clip_y + S.clip_h <= 480;
+}
 static int wide_hud_on(void)
 {
     static int on = -1;
@@ -6291,6 +6318,7 @@ static void do_draw_body(void)
 {
     static float *vbuf;
     static uint32_t vbuf_cap;
+    int hud_mark = 0;
     uint32_t n, i, k, out_n, fan_expand;
     int mode;
     int slot;
@@ -6663,7 +6691,7 @@ static void do_draw_body(void)
      * converted positions back, so they take the old path. */
     wide2d = nv2a_wide_scene() && S.xf_mode != NV2A_XF_MODE_FIXED
           && g_pcache[slot].inputs == 0x1F9B && attr_at[0] >= 0
-          && S.clip_w == 640 && S.clip_h == 480;
+          && wide_flat_screen();
 
     { double vbo0 = g_prof.vbo;   /* vc_prepare's uploads count as vbo */
       PROF_T0();
@@ -6830,9 +6858,28 @@ static void do_draw_body(void)
 
     g_wide_squeeze = 0;
     memset(g_wide_ext, 0, sizeof g_wide_ext);
+    /* A title's own mark on a HUD piece (see NV2A_WIDE_MARK_RIGHT): taken off
+     * again here, whatever the picture's shape is by now. */
+    hud_mark = 0;
+    if (!vc_vb && S.xf_mode != NV2A_XF_MODE_FIXED && g_pcache[slot].inputs == 0x1F9B
+        && attr_at[0] >= 0 && out_n) {
+        const float half = 0.5f * NV2A_WIDE_MARK_RIGHT;
+        float least = 1e30f;
+        uint32_t k4;
+        for (k4 = 0; k4 < out_n; k4++) {
+            float x4 = vbuf[(size_t)k4 * stride_floats + (uint32_t)attr_at[0]];
+            if (x4 < least) least = x4;
+        }
+        if (least >= half && least < NV2A_WIDE_MARK_LEFT + NV2A_WIDE_MARK_RIGHT) {
+            float off = least >= NV2A_WIDE_MARK_LEFT - half ? NV2A_WIDE_MARK_LEFT : NV2A_WIDE_MARK_RIGHT;
+            hud_mark = off == NV2A_WIDE_MARK_LEFT ? -1 : 1;
+            for (k4 = 0; k4 < out_n; k4++)
+                vbuf[(size_t)k4 * stride_floats + (uint32_t)attr_at[0]] -= off;
+        }
+    }
     if (nv2a_wide_scene() && S.xf_mode != NV2A_XF_MODE_FIXED
         && g_pcache[slot].inputs == 0x1F9B && attr_at[0] >= 0
-        && S.clip_w == 640 && S.clip_h == 480) {
+        && wide_flat_screen()) {
         float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
         uint32_t k3;
         for (k3 = 0; k3 < out_n; k3++) {
@@ -6847,8 +6894,15 @@ static void do_draw_body(void)
          * pixels (0..2560 at 4x), the title's overlays in 640x480 ones. */
         { float sx = fabsf(S.u.vp_scale[0]) > 1e-6f ? fabsf(S.u.vp_scale[0]) : 320.0f;
           float sy = fabsf(S.u.vp_scale[1]) > 1e-6f ? fabsf(S.u.vp_scale[1]) : 240.0f;
-          lo = (lo - S.u.vp_off[0]) / sx; hi = (hi - S.u.vp_off[0]) / sx;
-          ylo = (ylo - S.u.vp_off[1]) / sy; yhi = (yhi - S.u.vp_off[1]) / sy; }
+          if (S.clip_w == 640 && S.clip_h == 480) {
+              lo = (lo - S.u.vp_off[0]) / sx; hi = (hi - S.u.vp_off[0]) / sx;
+              ylo = (ylo - S.u.vp_off[1]) / sy; yhi = (yhi - S.u.vp_off[1]) / sy;
+          } else {
+              /* Under a viewport cut out of the screen the positions are
+               * still the screen's own pixels. */
+              lo = (lo - 320.0f) / 320.0f; hi = (hi - 320.0f) / 320.0f;
+              ylo = (ylo - 240.0f) / 240.0f; yhi = (yhi - 240.0f) / 240.0f;
+          } }
         g_wide_ext[0] = lo; g_wide_ext[1] = hi; g_wide_ext[2] = ylo; g_wide_ext[3] = yhi;
         /* Spanning (nearly) the whole width or the whole height: a backdrop,
          * a fade, a frame -- left to fill the 16:9 screen. Anything smaller
@@ -6866,8 +6920,8 @@ static void do_draw_body(void)
      * they stay where they are. */
     g_wide_anchor = 0.0f;
     { static uint32_t hud_next = 0xFFFFFFFFu; static int hud_side;
-      if (nv2a_wide_scene() && wide_hud_on() && S.clip_w == 640 && S.clip_h == 480
-          && g_wide_s < 0.999f && S.tex[0].enabled) {
+      if (nv2a_wide_scene() && wide_hud_on() && (hud_mark || (S.clip_w == 640 && S.clip_h == 480))
+          && g_wide_s < 0.999f && (hud_mark || S.tex[0].enabled)) {
           int flat = S.xf_mode != NV2A_XF_MODE_FIXED && g_pcache[slot].inputs == 0x1F9B;
           if (flat && g_wide_squeeze && wide_hud_sheet(&S.tex[0])) {
               hud_side = g_wide_ext[0] >= 0.1f ? 1 : g_wide_ext[1] <= -0.1f ? -1 : 0;
@@ -6878,6 +6932,8 @@ static void do_draw_body(void)
               g_wide_anchor = (float)hud_side * (1.0f - g_wide_s);
               hud_next = S.draws + 1;
           }
+          if (flat && g_wide_squeeze && hud_mark && wide_hud_on())
+              g_wide_anchor = (float)hud_mark * (1.0f - g_wide_s);
           if (g_wide_anchor != 0.0f) {
               static int said;
               if (said < 24) {
@@ -7413,6 +7469,12 @@ static void do_draw_body(void)
     float wshift = g_wide_shift;
     memcpy(vp_scale_eff, S.u.vp_scale, sizeof vp_scale_eff);
     if (g_wide_squeeze) vp_scale_eff[0] *= 1.0f / g_wide_s;
+    /* The scale squeezes about the viewport's centre. A viewport cut out of
+     * the screen (wide_flat_screen) has its centre elsewhere, and what is
+     * drawn in it goes toward the screen's centre like everything else. */
+    if (g_wide_squeeze && !(S.clip_w == 640 && S.clip_h == 480))
+        wshift -= (1.0f - g_wide_s) * (0.5f * (float)g_fbo_w - ((float)S.clip_x + 0.5f * (float)S.clip_w))
+                  / g_wide_s;
     /* A HUD piece's move to the edge (g_wide_anchor, NDC) in the shift's
      * title pixels: the fixed-function epilogue divides by half the surface,
      * a program's by its viewport scale -- squeezed or not -- and then maps

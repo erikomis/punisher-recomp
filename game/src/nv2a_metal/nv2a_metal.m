@@ -881,6 +881,15 @@ static void mtl_target_copy(uint32_t sh, uint32_t sx, uint32_t sy,
            sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
               toTexture:g_tex[d->color - 1].tex destinationSlice:0 destinationLevel:0
       destinationOrigin:MTLOriginMake(dx, dy, 0)];
+    /* Both multisampled: the samples too, so the copy is still there after
+     * the destination's next pass, which loads its samples and resolves them
+     * over the picture (a display buffer the title copies a saved frame into
+     * and then draws on -- its loading screen). */
+    if (s->mscol && d->mscol && s->mscol.sampleCount == d->mscol.sampleCount)
+        [bl copyFromTexture:s->mscol sourceSlice:0 sourceLevel:0
+               sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:d->mscol destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(dx, dy, 0)];
     [bl endEncoding];
     g_n_snapshots++;
 }

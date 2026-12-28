@@ -702,6 +702,11 @@ static struct {
     uint32_t last_draw;   /* S.draws when last drawn or cleared into */
     uint32_t fmt;         /* SET_SURFACE_FORMAT when it was last bound */
     uint32_t serial;      /* allocation holding its memory when last bound */
+    /* S.frames of the last frame a draw went into it, and of the one before
+     * that (0: none): whether the title redraws it every frame or two, so
+     * that a draw left out while its pipeline is built is missed for a frame
+     * and no longer (draw_hint_for, below). */
+    uint32_t frame_cur, frame_prev;
 } g_surf[SURF_CACHE];
 static uint32_t g_surf_clock;
 static int      g_dump_burst_left, g_dump_burst_every = 1;
@@ -810,6 +815,8 @@ static struct {
     double   idle_s;                            /* building ahead for the shader cache */
     double   pso_ms0;                           /* the backend's pipeline time at the frame's start */
     double   gpu_busy0, gpu_wait0;              /* and its GPU times (gpu_ms) */
+    uint64_t async_skip0;                       /* and its builds (async_stats) */
+    double   async_wait0;
     uint32_t draws0;
 } g_hf;                                         /* this frame */
 static struct {
@@ -2770,6 +2777,7 @@ static void surface_bind(uint32_t offset, uint32_t w, uint32_t h)
         g_surf[slot].used = 1;
         g_surf[slot].offset = offset;
         g_surf[slot].w = w; g_surf[slot].h = h;
+        g_surf[slot].frame_cur = g_surf[slot].frame_prev = 0;
         fprintf(stderr, "  [GL] surface %08X: new %ux%u render target\n",
                 offset, w, h);
     }
@@ -2819,6 +2827,37 @@ static uint32_t surface_texture(uint32_t offset, uint32_t w, uint32_t h)
 {
     int i = surface_find(offset, w, h, 0);
     return i >= 0 ? G->target_texture(g_surf[i].rt) : 0;
+}
+
+/*
+ * Whether the coming draw may be left out while its program or pipeline is
+ * still being built (Nv2aGfx.draw_hint, RECOMP_ASYNC_SHADERS).
+ *
+ * Only where missing it costs one frame: a target the title drew into in
+ * one of the last few frames as well, and so will draw again in the next --
+ * the two display buffers, the scratch surfaces redrawn every frame. A new
+ * target, or one drawn once and sampled from then on (a picture made at a
+ * level's start), waits for the build instead: there a draw left out would
+ * stay missing until the title happened to draw it again.
+ * RECOMP_ASYNC_SKIP=0: never left out (every build waited for, on the
+ * builder threads where it can be); =all: always (a test).
+ */
+static int g_hint_last = -1;
+static void draw_hint_for(void)
+{
+    static int mode = -1;
+    int may = 0;
+    if (!G->draw_hint) return;
+    if (mode < 0) {
+        const char *v = getenv("RECOMP_ASYNC_SKIP");
+        mode = !v ? 1 : (v[0] == 'a' || v[0] == 'A') ? 2 : (v[0] == '0') ? 0 : 1;
+    }
+    if (g_cur_surf >= 0 && g_cur_surf < SURF_CACHE) {
+        uint32_t *cur = &g_surf[g_cur_surf].frame_cur, *prev = &g_surf[g_cur_surf].frame_prev;
+        if (*cur != S.frames + 1) { *prev = *cur; *cur = S.frames + 1; }
+        may = mode == 2 || (mode == 1 && *prev && S.frames + 1 - *prev <= 4);
+    }
+    if (may != g_hint_last) { G->draw_hint(may); g_hint_last = may; }
 }
 
 /* ---- shaders ------------------------------------------------------------ */
@@ -9047,6 +9086,7 @@ static void do_draw_body(void)
         } }
     }
     if (!curtain_skip && !g_surf_lost) {
+        draw_hint_for();
         PROF_T0();
         if (vc_vb && !vc_seq) G->draw_indexed(mode, out_n, vc_i32);
         else                  G->draw(mode, out_n);
@@ -11375,7 +11415,7 @@ static void frame_pace(void)
                       if (g_ht.logged < 200 || g_ht.hitches % 50 == 0) {
                           double pso = G->pipeline_ms ? G->pipeline_ms() - g_hf.pso_ms0 : 0.0;
                           double other = ms - 1000.0 * (g_hf.compile_s + g_hf.tex_s + g_hf.idle_s) - pso;
-                          char pl[96] = "";
+                          char pl[192] = "";
                           if (G->pipeline_ms) snprintf(pl, sizeof pl, ", pipelines %.1f ms", pso);
                           char gp[96] = "";
                           if (g_hf.idle_s > 0.0)
@@ -11390,6 +11430,15 @@ static void frame_pace(void)
                               snprintf(gp, sizeof gp, " (GPU busy %.1f ms, waited for %.1f)",
                                        busy - g_hf.gpu_busy0, waited - g_hf.gpu_wait0);
                           }
+                          /* Builds off the drawing thread: the draws left
+                           * out meanwhile, and the waits for the rest. */
+                          if (G->async_stats) {
+                              uint64_t sk = 0; double wt = 0.0;
+                              G->async_stats(&sk, &wt);
+                              snprintf(pl + strlen(pl), sizeof pl - strlen(pl),
+                                       ", %llu draws left out while built, %.1f ms waited",
+                                       (unsigned long long)(sk - g_hf.async_skip0), wt - g_hf.async_wait0);
+                          }
                           g_ht.logged++;
                           fprintf(stderr, "[HITCH] frame %u: %.1f ms flip to flip, %u draws | "
                                   "%u programs built in %.1f ms (worst %.1f)%s | %u textures new, "
@@ -11402,11 +11451,25 @@ static void frame_pace(void)
                       }
                   }
               }
+              /* Draws left out while their pipelines were built: where they
+               * were (any frame, slow or not), the first few hundred times. */
+              if (G->async_stats) {
+                  static unsigned said;
+                  uint64_t sk = 0; double wt = 0.0;
+                  G->async_stats(&sk, &wt);
+                  if (sk != g_hf.async_skip0 && said < 300) {
+                      said++;
+                      fprintf(stderr, "[ASYNC] frame %u: %llu draws of %u left out while their "
+                              "pipelines were built\n", S.frames,
+                              (unsigned long long)(sk - g_hf.async_skip0), S.draws - g_hf.draws0);
+                  }
+              }
               g_pace_st.last = t;
               memset(&g_hf, 0, sizeof g_hf);
               g_hf.draws0 = S.draws;
               if (G->pipeline_ms) g_hf.pso_ms0 = G->pipeline_ms();
-              if (G->gpu_ms) G->gpu_ms(&g_hf.gpu_busy0, &g_hf.gpu_wait0); }
+              if (G->gpu_ms) G->gpu_ms(&g_hf.gpu_busy0, &g_hf.gpu_wait0);
+              if (G->async_stats) G->async_stats(&g_hf.async_skip0, &g_hf.async_wait0); }
         }
 }
 

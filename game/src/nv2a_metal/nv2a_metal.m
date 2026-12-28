@@ -58,6 +58,7 @@
 #include "../nv2a_gl/nv2a_backend.h"
 #include "../nv2a_gl/nv2a_shader_cache.h"
 #include "../nv2a_gl/nv2a_smaa.h"
+#include "../nv2a_gl/nv2a_jobs.h"
 
 #if !__has_feature(objc_arc)
 #error "nv2a_metal.m is written for ARC: compile it with -fobjc-arc"
@@ -127,8 +128,21 @@ static MtlRT    g_rt[MTL_MAX_RT];
 static uint32_t g_cur_rt;
 static int      g_samples = 1;  /* every target's, samples(): set before the first */
 
+/* A program's functions being compiled on a builder (nv2a_jobs.h). Kept with
+ * the program until its slot is used again: a pipeline job that waited for
+ * it reads vf and ff from here. */
+typedef struct {
+    Nv2aJob         hdr;
+    char           *vsrc, *fsrc;   /* copies, freed when collected */
+    const char     *what;
+    id<MTLFunction> vf, ff;        /* the results */
+    double          ms;
+} MtlProgJob;
+
 typedef struct {
     id<MTLFunction> vf, ff;
+    MtlProgJob      job;       /* while `pending`: being compiled */
+    int             pending, failed;
     uint64_t        uses;      /* bit per Nv2aUniformId the source reads */
     uint64_t        skey;      /* the shader cache's key for its sources, 0 none */
     uint32_t        sid;       /* the renderer's key for the state it was made from, 0 none */
@@ -954,16 +968,27 @@ static uint64_t uniforms_used(const char *vsrc, const char *fsrc)
     return m;
 }
 
+/* RECOMP_MTL_FASTMATH, read once on the drawing thread (mtl_init) before
+ * any builder thread compiles. */
+static int g_fastmath = -1;
+static const char *g_cache_bust;
+static void fastmath_init(void)
+{
+    if (g_fastmath < 0) {
+        g_cache_bust = getenv("RECOMP_MTL_CACHE_BUST");
+        const char *v = getenv("RECOMP_MTL_FASTMATH");
+        g_fastmath = !(v && *v == '0');
+    }
+}
+
 static id<MTLFunction> compile_fn(const char *src, NSString *name, const char *what, int stage)
 {
-    static int fast = -1;
+    int fast;
     NSError *err = nil;
     MTLCompileOptions *o;
     id<MTLLibrary> lib;
-    if (fast < 0) {
-        const char *v = getenv("RECOMP_MTL_FASTMATH");
-        fast = !(v && *v == '0');
-    }
+    fastmath_init();
+    fast = g_fastmath;
     o = [MTLCompileOptions new];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -973,7 +998,16 @@ static id<MTLFunction> compile_fn(const char *src, NSString *name, const char *w
      * in nv2a_vsh.c): what makes [[invariant]] mean anything. */
     if (nv2a_vsh_msl_invariant && [o respondsToSelector:@selector(setPreserveInvariance:)])
         o.preserveInvariance = YES;
-    lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&err];
+    /* RECOMP_MTL_CACHE_BUST=<word> (a test): a comment with it ahead of every
+     * source, so that the system's own cache of compiled Metal (shared by
+     * every run on the machine) has none of them -- a first start, measured
+     * as a player's would be. */
+    { const char *bust = g_cache_bust;
+      if (bust && *bust) {
+          NSString *s = [NSString stringWithFormat:@"// %s\n%s", bust, src];
+          lib = [g_dev newLibraryWithSource:s options:o error:&err];
+      } else
+          lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&err]; }
     if (!lib) {
         fprintf(stderr, "  [MTL] %s (%s) failed to compile:\n%s\n", what,
                 stage ? "fragment" : "vertex", [[err localizedDescription] UTF8String]);
@@ -1065,6 +1099,82 @@ static void warm_pso_put(uint64_t key, uint32_t recipe, id<MTLRenderPipelineStat
     pthread_mutex_unlock(&g_warm_mu);
 }
 
+/* ---- programs and pipelines built off this thread (nv2a_jobs.h) -------------
+ *
+ * A program the game draws with for the first time used to be compiled here
+ * and then, at its first draw, a pipeline state made for every blend state
+ * it was drawn with: tens of milliseconds each, in the frame the scene first
+ * appeared. With RECOMP_ASYNC_SHADERS on (the default) both are jobs for the
+ * builder threads. A draw whose pipeline is not made yet is left out while
+ * the front half says that is harmless (draw_hint: the target is redrawn
+ * every frame), and otherwise waits for it -- doing the job itself if no
+ * builder has started it. */
+static int      g_async = -1;          /* builders running: 1 */
+static int      g_may_skip;            /* the last draw_hint */
+static uint64_t g_n_async_skipped;     /* draws left out while their pipeline was built */
+static double   g_ms_async_wait;       /* this thread waiting for a build */
+static double   g_ms_bg_compile, g_ms_bg_pso;   /* the builders' time */
+static uint32_t g_n_async_progs, g_n_async_psos, g_n_async_waits;
+static uint64_t g_n_draw_calls;        /* draws handed to this backend (nvj_hold_pick) */
+static NvjHold  g_hold;                /* the last picture, held (nv2a_jobs.h) */
+
+static int async_on(void)
+{
+    if (g_async < 0) {
+        g_async = 0;
+        if (nvj_async_wanted()) {
+            int n = nvj_start(nvj_suggest(3), 0);
+            g_async = n > 0;
+            fprintf(stderr, "  [MTL] programs and pipelines built on %d threads of their own; a draw "
+                    "redrawn every frame is left out until its pipeline is ready "
+                    "(RECOMP_ASYNC_SHADERS=0: built where they are first needed)\n", n);
+        }
+    }
+    return g_async;
+}
+
+static void prog_job_run(Nv2aJob *h)
+{
+    MtlProgJob *j = (MtlProgJob *)h;
+    double t0 = now_ms();
+    @autoreleasepool {
+        id<MTLFunction> vf = compile_fn(j->vsrc, @"nv2a_vsh_main", j->what, 0);
+        id<MTLFunction> ff = vf ? compile_fn(j->fsrc, @"nv2a_psh_main", j->what, 1) : nil;
+        j->vf = vf; j->ff = ff;
+    }
+    j->ms = now_ms() - t0;
+}
+
+/* Whether program `p`'s functions are here: a finished job's taken in, or
+ * with `wait`, an unfinished one waited for first. */
+static int prog_ready(MtlProg *p, int wait)
+{
+    MtlProgJob *j = &p->job;
+    if (!p->pending) return p->vf != nil && p->ff != nil;
+    if (!nvj_done(&j->hdr)) {
+        double t0;
+        if (!wait) return 0;
+        t0 = now_ms();
+        nvj_wait(&j->hdr);
+        g_ms_async_wait += now_ms() - t0;
+        g_ms_pso += now_ms() - t0;
+        g_n_async_waits++;
+    }
+    p->pending = 0;
+    g_ms_bg_compile += j->ms;
+    if (j->vf && j->ff) {
+        p->vf = j->vf; p->ff = j->ff;
+        if (p->skey) { nv2a_sc_add(p->skey, j->vsrc, j->fsrc); warm_fn_put(p->skey, p->vf, p->ff, 0); }
+    } else {
+        p->failed = 1;
+    }
+    free(j->vsrc); free(j->fsrc);
+    j->vsrc = j->fsrc = NULL;
+    return p->vf != nil && p->ff != nil;
+}
+
+static void pjobs_drop_prog(uint32_t prog);
+
 static uint32_t mtl_prog_new(const char *vsrc, const char *fsrc, const char *what)
 {
     uint32_t i;
@@ -1076,8 +1186,21 @@ static uint32_t mtl_prog_new(const char *vsrc, const char *fsrc, const char *wha
     key = nv2a_sc_is_open() ? nv2a_sc_key(vsrc, fsrc) : 0;
     @autoreleasepool {
         int have = key ? warm_fn_get(key, &vf, &ff) : 0;
+        g_prog[i].pending = g_prog[i].failed = 0;
         if (have) {
             if (have == 2) g_warm_hits++; else g_keep_hits++;
+        } else if (async_on()) {
+            /* Compiled on a builder; the first draw that needs it collects
+             * it (prog_ready). */
+            MtlProgJob *j = &g_prog[i].job;
+            j->vsrc = strdup(vsrc); j->fsrc = strdup(fsrc);
+            if (!j->vsrc || !j->fsrc) { free(j->vsrc); free(j->fsrc); j->vsrc = j->fsrc = NULL; return 0; }
+            j->what = what; j->vf = nil; j->ff = nil; j->ms = 0.0;
+            j->hdr.fn = prog_job_run;
+            atomic_store(&j->hdr.state, NVJ_IDLE);
+            g_prog[i].pending = 1;
+            g_n_async_progs++;
+            nvj_submit(&j->hdr);
         } else {
             double t0 = now_ms();
             vf = compile_fn(vsrc, @"nv2a_vsh_main", what, 0);
@@ -1107,6 +1230,11 @@ static int prog_ok(uint32_t h) { return h && h <= MTL_MAX_PROG && g_prog[h - 1].
 static void mtl_prog_free(uint32_t h)
 {
     if (!prog_ok(h)) return;
+    /* Nothing of it may still be on a builder when the slot is used again. */
+    pjobs_drop_prog(h);
+    if (g_prog[h - 1].pending) { nvj_wait(&g_prog[h - 1].job.hdr); prog_ready(&g_prog[h - 1], 1); }
+    g_prog[h - 1].job.vf = nil;
+    g_prog[h - 1].job.ff = nil;
     /* Its pipelines stay in the cache under its old generation and are
      * never matched again; they go as their slots are reused. */
     g_prog[h - 1].vf = nil;
@@ -1358,6 +1486,76 @@ static void mtl_cache_open(const char *dir, const char *tag)
     }
 }
 
+/* Pipeline states being made on a builder: at most MTL_PJOBS at once (a
+ * scene's first frame asks for a few dozen); past that they are made here. */
+#define MTL_PJOBS 256
+typedef struct {
+    Nv2aJob         hdr;
+    int             used;
+    uint32_t        prog, gen, recipe;
+    id<MTLFunction> vf, ff;            /* the program's, when it was ready */
+    MtlProgJob     *pj;                /* or its job, to wait for first */
+    id<MTLRenderPipelineState> pso;    /* the result */
+    double          ms;
+} MtlPsoJob;
+static MtlPsoJob g_pjobs[MTL_PJOBS];
+static int       g_npjobs;             /* slots in use */
+
+static void pso_job_run(Nv2aJob *h)
+{
+    MtlPsoJob *j = (MtlPsoJob *)h;
+    double t0;
+    id<MTLFunction> vf = j->vf, ff = j->ff;
+    if (j->pj) {
+        /* The program's own job first (done here if no builder has it). Its
+         * results stay in it until the program's slot is used again, and
+         * that waits for this job (pjobs_drop_prog). */
+        nvj_wait(&j->pj->hdr);
+        vf = j->pj->vf; ff = j->pj->ff;
+    }
+    t0 = now_ms();
+    if (vf && ff) {
+        NSError *err = nil;
+        j->pso = make_pso(vf, ff, j->recipe, &err);
+        if (!j->pso) {
+            static atomic_int said;
+            if (atomic_fetch_add(&said, 1) < 10)
+                fprintf(stderr, "  [MTL] pipeline failed: %s\n", [[err localizedDescription] UTF8String]);
+        }
+    }
+    j->ms = now_ms() - t0;
+}
+
+static MtlPsoJob *pjob_find(uint32_t prog, uint32_t gen, uint32_t recipe)
+{
+    int i;
+    if (!g_npjobs) return NULL;
+    for (i = 0; i < MTL_PJOBS; i++)
+        if (g_pjobs[i].used && g_pjobs[i].prog == prog && g_pjobs[i].gen == gen
+            && g_pjobs[i].recipe == recipe)
+            return &g_pjobs[i];
+    return NULL;
+}
+
+static void pjob_release(MtlPsoJob *j)
+{
+    j->vf = nil; j->ff = nil; j->pso = nil; j->pj = NULL;
+    j->used = 0;
+    g_npjobs--;
+}
+
+/* Every pipeline job of a program that is going: finished, and let go. */
+static void pjobs_drop_prog(uint32_t prog)
+{
+    int i;
+    if (!g_npjobs) return;
+    for (i = 0; i < MTL_PJOBS; i++)
+        if (g_pjobs[i].used && g_pjobs[i].prog == prog) {
+            nvj_wait(&g_pjobs[i].hdr);
+            pjob_release(&g_pjobs[i]);
+        }
+}
+
 static id<MTLRenderPipelineState> pso_for(uint32_t prog)
 {
     static int nob = -1;
@@ -1385,6 +1583,28 @@ static id<MTLRenderPipelineState> pso_for(uint32_t prog)
         if (e->key == key) return e->pso;
         if (!e->key) break;
     }
+    /* Being made on a builder: taken when it is done, or -- unless the draw
+     * may be left out -- waited for. */
+    {
+        MtlPsoJob *j = pjob_find(prog, p->gen, recipe);
+        if (j) {
+            if (!nvj_done(&j->hdr)) {
+                double t0;
+                if (g_may_skip) { g_n_async_skipped++; return nil; }
+                t0 = now_ms();
+                nvj_wait(&j->hdr);
+                g_ms_async_wait += now_ms() - t0;
+                g_ms_pso += now_ms() - t0;
+                g_n_async_waits++;
+            }
+            pso = j->pso;
+            g_ms_bg_pso += j->ms;
+            pjob_release(j);
+            prog_ready(p, 1);              /* its program's job is done too */
+            if (pso && p->skey) { nv2a_sc_recipe_add(p->skey, recipe); warm_pso_put(p->skey, recipe, pso, 0); }
+            goto have_pso;
+        }
+    }
     /* The first use of this pair this run: kept with the state the program was
      * made from, so that a later start -- here, or anywhere the engine's list
      * of states goes -- can build the pipeline before it is needed. */
@@ -1396,6 +1616,28 @@ static id<MTLRenderPipelineState> pso_for(uint32_t prog)
             if (ahead) g_warm_pso_hits++; else g_keep_pso_hits++;
         }
     }
+    if (!pso && p->failed) return nil;
+    if (!pso && g_async > 0 && g_npjobs < MTL_PJOBS) {
+        /* Hand it to a builder -- after the program's own job, if that is
+         * not finished -- and leave this draw out, or wait. */
+        int ready = prog_ready(p, 0), i;
+        if (!ready && !p->pending) return nil;          /* it failed */
+        for (i = 0; i < MTL_PJOBS && g_pjobs[i].used; i++) { }
+        if (i < MTL_PJOBS) {
+            MtlPsoJob *j = &g_pjobs[i];
+            j->used = 1; g_npjobs++;
+            j->prog = prog; j->gen = p->gen; j->recipe = recipe;
+            j->pso = nil; j->ms = 0.0;
+            if (ready) { j->vf = p->vf; j->ff = p->ff; j->pj = NULL; }
+            else       { j->vf = nil; j->ff = nil; j->pj = &p->job; }
+            j->hdr.fn = pso_job_run;
+            atomic_store(&j->hdr.state, NVJ_IDLE);
+            g_n_async_psos++;
+            nvj_submit(&j->hdr);
+            return pso_for(prog);                         /* skip or wait, as above */
+        }
+    }
+    if (!pso && !prog_ready(p, 1)) return nil;
     if (!pso) {
         double t0 = now_ms(), dt;
         pso = make_pso(p->vf, p->ff, recipe, &err);
@@ -1410,6 +1652,8 @@ static id<MTLRenderPipelineState> pso_for(uint32_t prog)
             fprintf(stderr, "  [MTL] pipeline failed: %s\n", [[err localizedDescription] UTF8String]);
         return nil;
     }
+have_pso:
+    if (!pso) return nil;
     g_n_psos++;
     /* Into the first empty slot of the chain, or over the slot it hashes to
      * when the chain is full (the table is sized never to be). */
@@ -1828,6 +2072,7 @@ static void mtl_draw(int prim, uint32_t count)
 {
     MTLPrimitiveType pt;
     if (!count || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
+    g_n_draw_calls++;
     if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
         static int nocull = -1;
         if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
@@ -1869,6 +2114,7 @@ static void mtl_draw_indexed(int prim, uint32_t count, int idx32)
 {
     MTLPrimitiveType pt;
     if (!count || !g_ibuf || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
+    g_n_draw_calls++;
     if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
         static int nocull = -1;
         if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
@@ -2315,6 +2561,12 @@ static void mtl_present(uint32_t h, uint32_t pw, uint32_t ph)
     flush_pending_clear();
     enc_end();
 
+    /* Most of this frame left out while its pipelines are built: the last
+     * whole picture stays up instead (nv2a_jobs.h, RECOMP_ASYNC_HOLD). */
+    if (g_async > 0 && rt_ok(h))
+        h = nvj_hold_pick(&g_hold, h, g_rt[h - 1].pw, g_rt[h - 1].ph, g_n_async_skipped,
+                          g_n_draw_calls, mtl_target_new, mtl_target_free, mtl_target_copy);
+
     /* Hand the frame to the presenter: copy it into a slot that is neither
      * the newest one (the presenter may be about to take that) nor the one
      * being shown -- of three, there is always one -- and publish it once
@@ -2368,6 +2620,7 @@ static int mtl_init(void)
     int i;
     g_dev = MTLCreateSystemDefaultDevice();
     if (!g_dev) return 0;
+    fastmath_init();
     { MTLCompileOptions *probe = [MTLCompileOptions new];
       const char *v = getenv("RECOMP_GL_INVARIANT");
       nv2a_vsh_msl_invariant = [probe respondsToSelector:@selector(setPreserveInvariance:)]
@@ -2436,6 +2689,15 @@ static void mtl_report(void)
     fprintf(stderr, "  [MTL] building: %.0f ms compiling %u programs, %.0f ms making %u "
             "pipelines (slowest %.1f ms)\n", g_ms_compile, g_n_progs, g_ms_pso, g_n_psos,
             g_ms_pso_max);
+    if (g_async > 0)
+        fprintf(stderr, "  [MTL] built off this thread: %u programs (%.0f ms) and %u pipelines "
+                "(%.0f ms); %llu draws left out meanwhile, %u waits (%.0f ms); "
+                "%u jobs done by the builders, %u by a waiting thread; the last picture held "
+                "for %llu frames (%llu times)\n",
+                g_n_async_progs, g_ms_bg_compile, g_n_async_psos, g_ms_bg_pso,
+                (unsigned long long)g_n_async_skipped, g_n_async_waits, g_ms_async_wait,
+                atomic_load(&nvj_ran_there), atomic_load(&nvj_ran_here),
+                (unsigned long long)g_hold.held, (unsigned long long)g_hold.events);
     if (g_samples > 1 || smaa_frames())
         fprintf(stderr, "  [MTL] anti-aliasing: %d samples a pixel; SMAA on %llu frames\n",
                 g_samples, (unsigned long long)smaa_frames());
@@ -2470,6 +2732,12 @@ static void mtl_report(void)
 }
 
 static double mtl_pipeline_ms(void) { return g_ms_pso; }
+static void mtl_draw_hint(int may_skip) { g_may_skip = may_skip; }
+static void mtl_async_stats(uint64_t *skipped, double *waited)
+{
+    *skipped = g_n_async_skipped;
+    *waited = g_ms_async_wait;
+}
 static void mtl_gpu_ms(double *busy, double *waited)
 {
     *busy = (double)atomic_load(&g_gpu_busy_us) / 1000.0;
@@ -2710,6 +2978,7 @@ static const Nv2aGfx g_metal = {
     mtl_gpu_ms,
     mtl_tex_new_dxt,            /* DXT as they are, where the GPU takes BC */
     mtl_target_copy,
+    mtl_draw_hint, mtl_async_stats,
 };
 
 const Nv2aGfx *nv2a_gfx_metal(void) { return &g_metal; }

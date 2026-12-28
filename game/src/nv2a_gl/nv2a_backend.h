@@ -465,6 +465,22 @@ typedef struct Nv2aGfx {
     void     (*target_copy)(uint32_t src_rt, uint32_t sx, uint32_t sy,
                             uint32_t dst_rt, uint32_t dx, uint32_t dy,
                             uint32_t w, uint32_t h);
+
+    /* Programs and pipelines built off the drawing thread (nv2a_jobs.h,
+     * RECOMP_ASYNC_SHADERS). prog_new then hands back a handle at once and
+     * the shaders are compiled meanwhile; a draw whose program or pipeline
+     * is not ready yet is left out while `may_skip` (from the last
+     * draw_hint) is set, and waited for while it is not. The front half
+     * sets it for the draws into a target the title redraws every frame or
+     * two -- a draw left out there is missing for that frame only -- and
+     * clears it for everything else (a target drawn once and sampled for a
+     * long time after, a new one). In order with the draws, like state().
+     * NULL where the backend builds everything where it is first needed. */
+    void     (*draw_hint)(int may_skip);
+    /* For a slow frame's line in the log: draws left out so far because
+     * what they needed was still being built, and milliseconds the drawing
+     * thread waited for a build. NULL where there is no such thing. */
+    void     (*async_stats)(uint64_t *skipped, double *waited_ms);
 } Nv2aGfx;
 
 /* The implementations. Each returns NULL where it cannot run (no Metal

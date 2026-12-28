@@ -92,6 +92,7 @@
 
 #include "../nv2a_gl/nv2a_backend.h"
 #include "../nv2a_gl/nv2a_shader_cache.h"
+#include "../nv2a_gl/nv2a_jobs.h"
 
 /*
  * What the host provides (weak: a build without a window still links).
@@ -434,8 +435,21 @@ static NvkRT    g_rt[NVK_MAX_RT];
 static uint32_t g_cur_rt;
 static int      g_samples = 1;
 
+/* A program's shaders being compiled on a builder (nv2a_jobs.h). Kept with
+ * the program until its slot is used again: a pipeline job that waited for
+ * it reads vs and fs from here. */
+typedef struct {
+    Nv2aJob        hdr;
+    char          *vsrc, *fsrc;  /* the program's to free when collected */
+    const char    *what;
+    VkShaderModule vs, fs;       /* the results */
+    double         ms;
+} NvkProgJob;
+
 typedef struct {
     VkShaderModule vs, fs;
+    NvkProgJob job;            /* while `pending`: being compiled */
+    int      pending, failed;
     uint64_t uses;             /* bit per Nv2aUniformId the source reads */
     uint64_t skey;             /* the shader cache's key for its sources, 0 none */
     uint32_t sid;              /* the renderer's key for the state it was made from */
@@ -932,11 +946,17 @@ static void flush_pending_clear(void);
 
 /* ---- textures ------------------------------------------------------------------------- */
 
+/* With textures made in order with the draws (the device thread's async
+ * textures, mt_tex_new) the walker hands out handles above this itself, and
+ * this thread's own (targets, the snapshot, black) come from below it. */
+#define NVK_TEX_SPLIT 1024
+static int g_tex_split;                  /* set once, before the device thread starts */
+
 static uint32_t tex_slot(void)
 {
-    uint32_t i;
-    for (i = 0; i < NVK_MAX_TEX; i++) {
-        uint32_t k = (g_tex_hint + i) % NVK_MAX_TEX;
+    uint32_t i, n = g_tex_split ? NVK_TEX_SPLIT : NVK_MAX_TEX;
+    for (i = 0; i < n; i++) {
+        uint32_t k = (g_tex_hint + i) % n;
         if (!g_tex[k].used) { g_tex_hint = k + 1; return k + 1; }
     }
     LOG("out of texture handles\n");
@@ -1045,14 +1065,36 @@ static int tex_upload(NvkTex *t, const void *data, uint32_t given, uint32_t bsz,
     return 1;
 }
 
+/* How many levels a texture made by tex_new has, and how many of them its
+ * texels hold (the rest made by halving): what mt_tex_new copies. */
+static uint32_t tex_levels(uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s,
+                           uint32_t *given_levels)
+{
+    uint32_t full = full_chain(w, h), lv;
+    int given = s->mip && s->levels > 1 && rgba;        /* the title's own chain */
+    lv = !s->mip ? 1 : (given && s->levels < full) ? s->levels : full;
+    if (!rgba) lv = 1;
+    if (given_levels) *given_levels = !rgba ? 0 : given ? (lv > 16 ? 16 : lv) : 1;
+    return lv;
+}
+
+static uint32_t tex_make(uint32_t hnd, uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s);
 static uint32_t vk_tex_new(uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s)
 {
-    uint32_t hnd, full;
-    NvkTex *t;
-    int given;
+    uint32_t hnd;
     if (!w || !h) return 0;
     hnd = tex_slot();
     if (!hnd) return 0;
+    return tex_make(hnd, w, h, rgba, s);
+}
+
+/* tex_new into handle `hnd`, which is free. */
+static uint32_t tex_make(uint32_t hnd, uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s)
+{
+    uint32_t full;
+    NvkTex *t;
+    int given;
+    if (!hnd || hnd > NVK_MAX_TEX || g_tex[hnd - 1].used) return 0;
     t = &g_tex[hnd - 1];
     memset(t, 0, sizeof *t);
     given = s->mip && s->levels > 1 && rgba;        /* the title's own chain */
@@ -1110,19 +1152,49 @@ static int bc_ok(void)
     return ok;
 }
 
+/* Whether tex_new_dxt takes these as they are; the bytes of blocks it reads
+ * (every level it keeps) in *bytes. */
+static int dxt_takes(uint32_t w, uint32_t h, int dxt, const void *blocks, const Nv2aSampler *s,
+                     uint32_t *bytes)
+{
+    uint32_t bsz, full, lv, l, wl = w, hl = h, n = 0;
+    if (!blocks || !w || !h || (w & 3) || (h & 3) || (s->mip && s->levels < 2) || !bc_ok()) return 0;
+    if (dxt == 1) bsz = 8; else if (dxt == 3 || dxt == 5) bsz = 16; else return 0;
+    full = full_chain(w, h);
+    lv = !s->mip ? 1 : s->levels < full ? s->levels : full;
+    if (lv > 16) lv = 16;
+    for (l = 0; l < lv; l++) {
+        n += ((wl + 3) / 4) * ((hl + 3) / 4) * bsz;
+        wl = wl > 1 ? wl / 2 : 1; hl = hl > 1 ? hl / 2 : 1;
+    }
+    if (bytes) *bytes = n;
+    return 1;
+}
+
+static uint32_t tex_make_dxt(uint32_t hnd, uint32_t w, uint32_t h, int dxt, const void *blocks,
+                             const Nv2aSampler *s);
 static uint32_t vk_tex_new_dxt(uint32_t w, uint32_t h, int dxt, const void *blocks,
                                const Nv2aSampler *s)
 {
-    uint32_t hnd, bsz, full;
-    VkFormat pf;
-    NvkTex *t;
-    if (!blocks || !w || !h || (w & 3) || (h & 3) || (s->mip && s->levels < 2) || !bc_ok()) return 0;
-    if (dxt == 1)      { pf = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; bsz = 8; }
-    else if (dxt == 3) { pf = VK_FORMAT_BC2_UNORM_BLOCK; bsz = 16; }
-    else if (dxt == 5) { pf = VK_FORMAT_BC3_UNORM_BLOCK; bsz = 16; }
-    else return 0;
+    uint32_t hnd;
+    if (!dxt_takes(w, h, dxt, blocks, s, NULL)) return 0;
     hnd = tex_slot();
     if (!hnd) return 0;
+    return tex_make_dxt(hnd, w, h, dxt, blocks, s);
+}
+
+/* tex_new_dxt into handle `hnd`, which is free. */
+static uint32_t tex_make_dxt(uint32_t hnd, uint32_t w, uint32_t h, int dxt, const void *blocks,
+                             const Nv2aSampler *s)
+{
+    uint32_t bsz, full;
+    VkFormat pf;
+    NvkTex *t;
+    if (!dxt_takes(w, h, dxt, blocks, s, NULL)) return 0;
+    if (!hnd || hnd > NVK_MAX_TEX || g_tex[hnd - 1].used) return 0;
+    if (dxt == 1)      { pf = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; bsz = 8; }
+    else if (dxt == 3) { pf = VK_FORMAT_BC2_UNORM_BLOCK; bsz = 16; }
+    else               { pf = VK_FORMAT_BC3_UNORM_BLOCK; bsz = 16; }
     t = &g_tex[hnd - 1];
     memset(t, 0, sizeof *t);
     full = full_chain(w, h);
@@ -1722,20 +1794,137 @@ static int warm_pso_put(uint64_t key, uint32_t recipe, VkPipeline pso, int ahead
     return put;
 }
 
-static uint32_t vk_prog_new(const char *vsrc, const char *fsrc, const char *what)
+/* ---- programs and pipelines built off this thread (nv2a_jobs.h) -----------------------------
+ *
+ * The first draw with a program the game had not drawn with before used to
+ * compile its two shaders here (glslang, then the driver) and make its
+ * pipeline for each blend state: on a player's Radeon RX 6600 that was 50 to
+ * 350 ms in the frame a scene first appeared, with this thread -- and, through
+ * the synchronous calls, the walker -- stopped for all of it. With
+ * RECOMP_ASYNC_SHADERS on (the default) both are jobs for builder threads.
+ * prog_new hands back a handle at once; a draw whose pipeline is not made yet
+ * is left out while the front half says that is harmless (draw_hint: the
+ * target is redrawn every frame), and otherwise waits for it -- doing the job
+ * itself when no builder has started it, so it never waits behind others.
+ *
+ * Objects shared with the builders: a job's own fields (written by the
+ * builder, read here only once nvj_done() says it is finished); the shader
+ * modules a pipeline job reads, which are not destroyed while one of that
+ * program's jobs is unfinished (vk_prog_free waits for them); the pipeline
+ * cache, which vkCreateGraphicsPipelines may use from several threads at
+ * once (it is not created externally synchronised, and the background
+ * builders at cache_open already rely on that); and the shader cache's
+ * tables, under their own locks. */
+static int      g_async;               /* builders running: 1 (set in vk_init) */
+static int      g_may_skip;            /* the last draw_hint, on this thread */
+static atomic_ullong g_n_async_skipped;  /* draws left out while their pipeline was built */
+static atomic_ullong g_us_async_wait;    /* this thread waiting for a build, microseconds */
+static double   g_ms_bg_compile, g_ms_bg_pso;   /* the builders' time, as collected */
+static uint32_t g_n_async_progs, g_n_async_psos, g_n_async_waits;
+static uint64_t g_n_draw_calls;        /* draws handed to this backend (nvj_hold_pick) */
+static NvjHold  g_hold;                /* the last picture, held (nv2a_jobs.h) */
+
+static void async_start(void)
 {
-    uint32_t i;
+    int want = nvj_async_wanted(), n = 0;
+    if (want) {
+        /* Two on a phone or tablet, where heat is the budget; up to four on a
+         * computer. glslang recurses deeply: 4 MB of stack each, as the
+         * background builders have. */
+        int max = (g_is_mali || g_is_adreno || !g_is_desktop) ? 2 : 4;
+        n = nvj_start(nvj_suggest(max), 4u << 20);
+    }
+    g_async = n > 0;
+    if (want)
+        LOG("programs and pipelines built on %d threads of their own; a draw redrawn every frame is "
+            "left out until its pipeline is ready (RECOMP_ASYNC_SHADERS=0: built where first needed)\n", n);
+}
+
+static void async_wait_note(double t0)
+{
+    double dt = now_ms() - t0;
+    atomic_fetch_add(&g_us_async_wait, (unsigned long long)(dt * 1000.0));
+    g_ms_pso += dt;
+    g_n_async_waits++;
+}
+
+static void prog_job_run(Nv2aJob *h)
+{
+    NvkProgJob *j = (NvkProgJob *)h;
+    double t0 = now_ms();
+    j->vs = compile_fn(j->vsrc, 0, j->what);
+    j->fs = j->vs ? compile_fn(j->fsrc, 1, j->what) : VK_NULL_HANDLE;
+    if (j->vs && !j->fs) { vkDestroyShaderModule(g_dev, j->vs, NULL); j->vs = VK_NULL_HANDLE; }
+    j->ms = now_ms() - t0;
+}
+
+/* Whether program `p`'s shaders are here: a finished job's taken in, or with
+ * `wait`, an unfinished one waited for first. */
+static int prog_ready(NvkProg *p, int wait)
+{
+    NvkProgJob *j = &p->job;
+    if (!p->pending) return p->vs != VK_NULL_HANDLE && p->fs != VK_NULL_HANDLE;
+    if (!nvj_done(&j->hdr)) {
+        double t0;
+        if (!wait) return 0;
+        t0 = now_ms();
+        nvj_wait(&j->hdr);
+        async_wait_note(t0);
+    }
+    p->pending = 0;
+    g_ms_bg_compile += j->ms;
+    if (j->vs && j->fs) {
+        p->vs = j->vs; p->fs = j->fs;
+        p->own = 1;
+        if (p->skey) {
+            nv2a_sc_add(p->skey, j->vsrc, j->fsrc);
+            /* Into the table, which then owns them; if a background builder
+             * put the same program there meanwhile, these stay this slot's
+             * (a pipeline job may be reading them right now). */
+            if (warm_fn_put(p->skey, p->vs, p->fs, 0)) p->own = 0;
+        }
+    } else {
+        p->failed = 1;
+    }
+    free(j->vsrc); free(j->fsrc);
+    j->vsrc = j->fsrc = NULL;
+    return p->vs != VK_NULL_HANDLE && p->fs != VK_NULL_HANDLE;
+}
+
+static void pjobs_drop_prog(uint32_t prog);
+
+/* Program slot `i` (free) from its sources. With `own_src` the two strings
+ * were malloc'd for this and are freed here (or by the job). 1 if the slot
+ * is in use now. */
+static int prog_make(uint32_t i, char *vsrc, char *fsrc, int own_src, const char *what,
+                     uint32_t sid, uint64_t uses)
+{
     VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
     uint64_t key;
-    int have, own = 1;
-    if (!vsrc || !fsrc) return 0;
-    for (i = 0; i < NVK_MAX_PROG; i++) if (!g_prog[i].used) break;
-    if (i == NVK_MAX_PROG) { LOG("out of program slots\n"); return 0; }
+    int have, own = 1, pending = 0;
+    if (!vsrc || !fsrc || i >= NVK_MAX_PROG || g_prog[i].used) {
+        if (own_src) { free(vsrc); free(fsrc); }
+        return 0;
+    }
     key = nv2a_sc_is_open() ? nv2a_sc_key(vsrc, fsrc) : 0;
     have = key ? warm_fn_get(key, &vs, &fs) : 0;
     if (have) {
         if (have == 2) g_warm_hits++; else g_keep_hits++;
         own = 0;
+    } else if (g_async) {
+        NvkProgJob *j = &g_prog[i].job;
+        j->vsrc = own_src ? vsrc : strdup(vsrc);
+        j->fsrc = own_src ? fsrc : strdup(fsrc);
+        own_src = 0;
+        if (!j->vsrc || !j->fsrc) {
+            free(j->vsrc); free(j->fsrc); j->vsrc = j->fsrc = NULL;
+            return 0;
+        }
+        j->what = what; j->vs = j->fs = VK_NULL_HANDLE; j->ms = 0.0;
+        j->hdr.fn = prog_job_run;
+        atomic_store(&j->hdr.state, NVJ_IDLE);
+        pending = 1;
+        g_n_async_progs++;
     } else {
         double t0 = now_ms();
         vs = compile_fn(vsrc, 0, what);
@@ -1743,6 +1932,7 @@ static uint32_t vk_prog_new(const char *vsrc, const char *fsrc, const char *what
         g_ms_compile += now_ms() - t0;
         if (!vs || !fs) {
             if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
+            if (own_src) { free(vsrc); free(fsrc); }
             return 0;
         }
         if (key) {
@@ -1758,17 +1948,31 @@ static uint32_t vk_prog_new(const char *vsrc, const char *fsrc, const char *what
             }
         }
     }
+    if (own_src) { free(vsrc); free(fsrc); }
     g_prog[i].vs = vs; g_prog[i].fs = fs; g_prog[i].own = own;
+    g_prog[i].pending = pending; g_prog[i].failed = 0;
     g_prog[i].skey = key;
-    {   /* the state it was translated from, to file its blend recipes under
-         * (the shader seed: nv2a_gl.c) */
-        extern uint32_t nv2a_seed_building_id(void);
-        g_prog[i].sid = nv2a_seed_building_id();
-    }
-    g_prog[i].uses = uniforms_used(vsrc, fsrc);
+    g_prog[i].sid = sid;
+    g_prog[i].uses = uses;
     g_prog[i].gen = ++g_prog_gen;
     g_prog[i].used = 1;
     g_n_progs++;
+    if (pending) nvj_submit(&g_prog[i].job.hdr);
+    return 1;
+}
+
+static uint32_t vk_prog_new(const char *vsrc, const char *fsrc, const char *what)
+{
+    extern uint32_t nv2a_seed_building_id(void);
+    uint32_t i;
+    if (!vsrc || !fsrc) return 0;
+    for (i = 0; i < NVK_MAX_PROG; i++) if (!g_prog[i].used) break;
+    if (i == NVK_MAX_PROG) { LOG("out of program slots\n"); return 0; }
+    /* the state it was translated from, to file its blend recipes under (the
+     * shader seed: nv2a_gl.c) */
+    if (!prog_make(i, (char *)vsrc, (char *)fsrc, 0, what, nv2a_seed_building_id(),
+                   uniforms_used(vsrc, fsrc)))
+        return 0;
     return i + 1;
 }
 
@@ -1776,16 +1980,22 @@ static int prog_ok(uint32_t h) { return h && h <= NVK_MAX_PROG && g_prog[h - 1].
 
 static void vk_prog_free(uint32_t h)
 {
+    NvkProg *p;
     if (!prog_ok(h)) return;
+    p = &g_prog[h - 1];
+    /* Nothing of it may still be on a builder when its modules go. */
+    pjobs_drop_prog(h);
+    if (p->pending) prog_ready(p, 1);
     /* Its pipelines stay in the cache under its old generation and are never
      * matched again. A pipeline keeps nothing of the modules it was made
      * from, so those can go now -- unless the cache's table holds them. */
-    if (g_prog[h - 1].own) {
-        vkDestroyShaderModule(g_dev, g_prog[h - 1].vs, NULL);
-        vkDestroyShaderModule(g_dev, g_prog[h - 1].fs, NULL);
+    if (p->own) {
+        if (p->vs) vkDestroyShaderModule(g_dev, p->vs, NULL);
+        if (p->fs) vkDestroyShaderModule(g_dev, p->fs, NULL);
     }
-    g_prog[h - 1].vs = g_prog[h - 1].fs = VK_NULL_HANDLE;
-    g_prog[h - 1].used = 0;
+    p->vs = p->fs = VK_NULL_HANDLE;
+    p->job.vs = p->job.fs = VK_NULL_HANDLE;
+    p->used = 0;
     if (g_cur_prog == h) g_cur_prog = 0;
 }
 
@@ -2159,6 +2369,71 @@ static int depth_clamp_now(void)
     return force_clamp >= 0 ? force_clamp : ((g_rs.zclamp & 0xF0u) || g_rs.w_buffer) ? 1 : 0;
 }
 
+/* Pipelines being made on a builder: at most NVK_PJOBS at once (a scene's
+ * first frame asks for a few dozen); past that they are made here, as before. */
+#define NVK_PJOBS 256
+typedef struct {
+    Nv2aJob        hdr;
+    int            used;
+    uint32_t       prog, gen, recipe;
+    VkShaderModule vs, fs;             /* the program's, when it was ready */
+    NvkProgJob    *pj;                 /* or its job, to wait for first */
+    VkPipeline     pso;                /* the result */
+    double         ms;
+} NvkPsoJob;
+static NvkPsoJob g_pjobs[NVK_PJOBS];
+static int       g_npjobs;             /* slots in use */
+
+static void pso_job_run(Nv2aJob *h)
+{
+    NvkPsoJob *j = (NvkPsoJob *)h;
+    VkShaderModule vs = j->vs, fs = j->fs;
+    double t0;
+    if (j->pj) {
+        /* The program's own job first (done here if no builder has it). Its
+         * modules stay alive until the program's slot is freed, and that
+         * waits for this job first (pjobs_drop_prog). */
+        nvj_wait(&j->pj->hdr);
+        vs = j->pj->vs; fs = j->pj->fs;
+    }
+    t0 = now_ms();
+    j->pso = (vs && fs) ? make_pso(vs, fs, j->recipe) : VK_NULL_HANDLE;
+    j->ms = now_ms() - t0;
+}
+
+static NvkPsoJob *pjob_find(uint32_t prog, uint32_t gen, uint32_t recipe)
+{
+    int i;
+    if (!g_npjobs) return NULL;
+    for (i = 0; i < NVK_PJOBS; i++)
+        if (g_pjobs[i].used && g_pjobs[i].prog == prog && g_pjobs[i].gen == gen
+            && g_pjobs[i].recipe == recipe)
+            return &g_pjobs[i];
+    return NULL;
+}
+
+static void pjob_release(NvkPsoJob *j)
+{
+    j->used = 0; j->pj = NULL;
+    j->vs = j->fs = VK_NULL_HANDLE; j->pso = VK_NULL_HANDLE;
+    g_npjobs--;
+}
+
+/* Every pipeline job of a program that is going: finished, and let go. A
+ * pipeline made for it that nobody took is destroyed: no command buffer can
+ * name it. */
+static void pjobs_drop_prog(uint32_t prog)
+{
+    int i;
+    if (!g_npjobs) return;
+    for (i = 0; i < NVK_PJOBS; i++)
+        if (g_pjobs[i].used && g_pjobs[i].prog == prog) {
+            nvj_wait(&g_pjobs[i].hdr);
+            if (g_pjobs[i].pso) vkDestroyPipeline(g_dev, g_pjobs[i].pso, NULL);
+            pjob_release(&g_pjobs[i]);
+        }
+}
+
 static VkPipeline pso_for(uint32_t prog, uint32_t cls)
 {
     static int nob = -1;
@@ -2184,6 +2459,36 @@ static VkPipeline pso_for(uint32_t prog, uint32_t cls)
         if (e->key == key) return e->pso;
         if (!e->key) break;
     }
+    /* Being made on a builder: taken when it is done, or -- unless the draw
+     * may be left out -- waited for. */
+    {
+        NvkPsoJob *j = pjob_find(prog, p->gen, recipe);
+        if (j) {
+            if (!nvj_done(&j->hdr)) {
+                double t0;
+                if (g_may_skip) { atomic_fetch_add(&g_n_async_skipped, 1); return VK_NULL_HANDLE; }
+                t0 = now_ms();
+                nvj_wait(&j->hdr);
+                async_wait_note(t0);
+            }
+            pso = j->pso;
+            g_ms_bg_pso += j->ms;
+            if (j->ms > g_ms_pso_max) g_ms_pso_max = j->ms;
+            pjob_release(j);
+            prog_ready(p, 1);              /* its program's job is done too */
+            if (pso) {
+                g_pc_dirty = 1;
+                if (p->skey) {
+                    nv2a_sc_recipe_add(p->skey, recipe);
+                    if (!warm_pso_put(p->skey, recipe, pso, 0)) {
+                        VkPipeline other = warm_pso_get(p->skey, recipe, NULL);
+                        if (other) { vkDestroyPipeline(g_dev, pso, NULL); pso = other; }
+                    }
+                }
+            }
+            goto have_pso;
+        }
+    }
     if (p->sid) nv2a_sc_state_recipe(p->sid, recipe);
     {
         int ahead = 0;
@@ -2192,6 +2497,28 @@ static VkPipeline pso_for(uint32_t prog, uint32_t cls)
             if (ahead) g_warm_pso_hits++; else g_keep_pso_hits++;
         }
     }
+    if (!pso && p->failed) return VK_NULL_HANDLE;
+    if (!pso && g_async && g_npjobs < NVK_PJOBS) {
+        /* Hand it to a builder -- after the program's own job, if that has
+         * not finished -- then leave this draw out, or wait, as above. */
+        int ready = prog_ready(p, 0), k;
+        if (!ready && !p->pending) return VK_NULL_HANDLE;   /* it failed */
+        for (k = 0; k < NVK_PJOBS && g_pjobs[k].used; k++) { }
+        if (k < NVK_PJOBS) {
+            NvkPsoJob *j = &g_pjobs[k];
+            j->used = 1; g_npjobs++;
+            j->prog = prog; j->gen = p->gen; j->recipe = recipe;
+            j->pso = VK_NULL_HANDLE; j->ms = 0.0;
+            if (ready) { j->vs = p->vs; j->fs = p->fs; j->pj = NULL; }
+            else       { j->vs = j->fs = VK_NULL_HANDLE; j->pj = &p->job; }
+            j->hdr.fn = pso_job_run;
+            atomic_store(&j->hdr.state, NVJ_IDLE);
+            g_n_async_psos++;
+            nvj_submit(&j->hdr);
+            return pso_for(prog, cls);
+        }
+    }
+    if (!pso && !prog_ready(p, 1)) return VK_NULL_HANDLE;
     if (!pso) {
         double t0 = now_ms(), dt;
         pso = make_pso(p->vs, p->fs, recipe);
@@ -2208,6 +2535,7 @@ static VkPipeline pso_for(uint32_t prog, uint32_t cls)
             }
         }
     }
+have_pso:
     if (!pso) {
         static int said;
         if (said++ < 10) LOG("pipeline failed (recipe %08X)\n", recipe);
@@ -2832,6 +3160,7 @@ static void vk_draw(int prim, uint32_t count)
 static void draw_do(int prim, uint32_t count)
 {
     if (!count || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
+    g_n_draw_calls++;
     if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
         static int nocull = -1;
         if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
@@ -2894,6 +3223,7 @@ static void vk_draw_indexed(int prim, uint32_t count, int idx32)
     if (!count || !vbuf_ok(g_vb_bound) || !rt_ok(g_cur_rt) || !prog_ok(g_cur_prog)) return;
     b = &g_vbuf[g_vb_bound - 1];
     if (b->isrc < 0) return;
+    g_n_draw_calls++;
     if (prim >= NV2A_PRIM_TRIANGLES && g_rs.cull_enable && g_rs.cull_face == 0x408) {
         static int nocull = -1;
         if (nocull < 0) nocull = env_on("RECOMP_GL_NOCULL");
@@ -3322,6 +3652,12 @@ static void vk_present(uint32_t h, uint32_t pw, uint32_t ph)
      * (and what the next frame loads) is what the title asked for. */
     flush_pending_clear();
     enc_end();
+    /* Most of this frame left out while its pipelines are built: the last
+     * whole picture stays up instead (nv2a_jobs.h, RECOMP_ASYNC_HOLD). */
+    if (g_async && rt_ok(h))
+        h = nvj_hold_pick(&g_hold, h, g_rt[h - 1].pw, g_rt[h - 1].ph,
+                          (uint64_t)atomic_load(&g_n_async_skipped), g_n_draw_calls,
+                          vk_target_new, vk_target_free, vk_target_copy);
     if (rt_ok(h) && nv_window_sdl && nv_window_sdl()) {
         if (!nv_window_visible || nv_window_visible()) window_draw(&g_rt[h - 1]);
         else g_n_hidden++;
@@ -3660,6 +3996,7 @@ static int vk_init(void)
     memset(&s, 0, sizeof s);
     g_black = vk_tex_new(1, 1, px, &s);
     if (!g_black) { LOG("could not make a texture\n"); return 0; }
+    async_start();
     LOG("%s, Vulkan %u.%u.%u, driver %08X; uniforms %u + %u bytes a draw (%s), constants 3 KB when "
         "they change; %d frames in flight; depth %s\n",
         g_props.deviceName, VK_VERSION_MAJOR(g_props.apiVersion), VK_VERSION_MINOR(g_props.apiVersion),
@@ -3695,6 +4032,15 @@ static void vk_report(void)
         (double)g_kept_used / 1048576.0, (double)g_kept_total / 1048576.0);
     LOG("building: %.0f ms compiling %u programs, %.0f ms making %u pipelines (slowest %.1f ms)\n",
         g_ms_compile, g_n_progs, g_ms_pso, g_n_psos, g_ms_pso_max);
+    if (g_async)
+        LOG("built off the drawing thread: %u programs (%.0f ms) and %u pipelines (%.0f ms); %llu draws "
+            "left out meanwhile, %u waits (%.0f ms); %u jobs done by the builders, %u by a waiting thread; "
+            "the last picture held for %llu frames (%llu times)\n",
+            g_n_async_progs, g_ms_bg_compile, g_n_async_psos, g_ms_bg_pso,
+            (unsigned long long)atomic_load(&g_n_async_skipped), g_n_async_waits,
+            (double)atomic_load(&g_us_async_wait) / 1000.0,
+            atomic_load(&nvj_ran_there), atomic_load(&nvj_ran_here),
+            (unsigned long long)g_hold.held, (unsigned long long)g_hold.events);
     if (g_samples > 1) LOG("anti-aliasing: %d samples a pixel\n", g_samples);
     LOG("clears: %llu as load operations, %llu in a pass; %u surface copies, %u read-backs; "
         "arena peak %.1f MB a frame; %.0f ms waiting for the GPU\n",
@@ -3708,6 +4054,12 @@ static void vk_report(void)
 }
 
 static double vk_pipeline_ms(void) { return g_ms_pso; }
+static void vk_draw_hint(int may_skip) { g_may_skip = may_skip; }
+static void vk_async_stats(uint64_t *skipped, double *waited)
+{
+    *skipped = (uint64_t)atomic_load(&g_n_async_skipped);
+    *waited = (double)atomic_load(&g_us_async_wait) / 1000.0;
+}
 static void vk_gpu_ms(double *busy, double *waited)
 {
     *busy = g_ms_gpu_busy;
@@ -3742,7 +4094,7 @@ static int vk_samples(int n)
     if (p == g_samples) return p;
     for (i = 0; i < NVK_MAX_RT; i++)
         if (g_rt[i].used && !g_rt[i].flat) return g_samples;
-    if (g_n_psos || atomic_load(&g_warm_running)) return g_samples;
+    if (g_n_psos || g_npjobs || atomic_load(&g_warm_running)) return g_samples;
     pthread_mutex_lock(&g_warm_mu);
     i = g_nwpso;
     pthread_mutex_unlock(&g_warm_mu);
@@ -3780,6 +4132,7 @@ static const Nv2aGfx g_vulkan = {
     vk_gpu_ms,
     vk_tex_new_dxt,                     /* DXT as they are, where the GPU takes BC */
     vk_target_copy,
+    vk_draw_hint, vk_async_stats,
 };
 
 
@@ -3803,7 +4156,8 @@ static const Nv2aGfx g_vulkan = {
 enum {
     Q_WRAP = 1, Q_SYNC, Q_TARGET_FREE, Q_TARGET_BIND, Q_TEX_FREE, Q_PROG_FREE, Q_PROG_USE,
     Q_UNIFORM_F, Q_UNIFORM_I, Q_TEXTURE, Q_STATE, Q_STATE_INV, Q_VERTICES, Q_DRAW, Q_CLEAR,
-    Q_PRESENT, Q_VBUF_FREE, Q_VBUF_FILL, Q_VBUF_BIND, Q_DRAW_INDEXED, Q_UNIFORM_PART
+    Q_PRESENT, Q_VBUF_FREE, Q_VBUF_FILL, Q_VBUF_BIND, Q_DRAW_INDEXED, Q_UNIFORM_PART,
+    Q_DRAW_HINT, Q_PROG_NEW, Q_TEX_NEW
 };
 enum {
     S_TARGET_NEW = 1, S_SNAPSHOT, S_TARGET_READ, S_TEX_NEW, S_TEX_READ, S_PROG_NEW, S_REPORT,
@@ -3983,6 +4337,11 @@ static void q_do_sync(QSync *y)
 typedef struct { uint32_t nverts, stride, const_mask; int attr_at[16]; float const_attr[16][4]; } QVerts;
 typedef struct { uint32_t vb, stride, const_mask; int attr_at[16]; float const_attr[16][4]; } QBind;
 typedef struct { unsigned mask; float rgba[4]; float depth; uint32_t stencil; int has_rect; uint32_t rect[4]; } QClear;
+/* prog_new and tex_new in order with the draws, not waited for: the walker
+ * gives out the handle itself and hands over copies of the sources or the
+ * texels, which this thread frees. */
+typedef struct { uint32_t h, sid; uint64_t uses; char *v, *f; const char *what; } QProg;
+typedef struct { uint32_t h, w, ht; int dxt; Nv2aSampler s; void *data; } QTex;
 
 static void *q_main(void *arg)
 {
@@ -4062,6 +4421,21 @@ static void *q_main(void *arg)
                 break;
             }
             case Q_DRAW_INDEXED: vk_draw_indexed((int)a[0], a[1], (int)a[2]); break;
+            case Q_DRAW_HINT:   vk_draw_hint((int)a[0]); break;
+            case Q_PROG_NEW: {
+                QProg y;
+                memcpy(&y, a, sizeof y);
+                (void)prog_make(y.h - 1, y.v, y.f, 1, y.what, y.sid, y.uses);
+                break;
+            }
+            case Q_TEX_NEW: {
+                QTex y;
+                memcpy(&y, a, sizeof y);
+                if (y.dxt) (void)tex_make_dxt(y.h, y.w, y.ht, y.dxt, y.data, &y.s);
+                else       (void)tex_make(y.h, y.w, y.ht, y.data, &y.s);
+                free(y.data);
+                break;
+            }
             default: break;
             }
             rp += h[1];
@@ -4109,19 +4483,82 @@ static int mt_target_read(uint32_t h, uint32_t x, uint32_t yy, uint32_t w, uint3
     y.what = S_TARGET_READ; y.a = h; y.b = x; y.c = yy; y.d = w; y.i = (int)ht; y.j = bgra; y.out = out;
     return (int)q_sync(&y);
 }
+/*
+ * New textures without waiting (RECOMP_VK_ASYNC_TEX=0: waited for, as before).
+ *
+ * A new texture was a synchronous call: the walker waited for this thread to
+ * carry out everything queued before it -- every draw recorded so far, and
+ * any program or pipeline being made for them -- then for the texture. A
+ * scene's first frame makes a hundred or more (165 in one frame in a
+ * player's log, 61 ms "in textures"), each one such a wait. Now the walker
+ * gives out the handle (from above NVK_TEX_SPLIT; this thread's own come
+ * from below it), copies the texels, and goes on; the texture is made in
+ * order with the draws, before the first one that samples it.
+ */
+static uint8_t  g_mt_tex_used[NVK_MAX_TEX];
+static uint32_t g_mt_tex_hint;
+static uint32_t mt_tex_slot(void)
+{
+    uint32_t i, n = NVK_MAX_TEX - NVK_TEX_SPLIT;
+    for (i = 0; i < n; i++) {
+        uint32_t k = NVK_TEX_SPLIT + (g_mt_tex_hint + i) % n;
+        if (!g_mt_tex_used[k]) { g_mt_tex_used[k] = 1; g_mt_tex_hint = k - NVK_TEX_SPLIT + 1; return k + 1; }
+    }
+    return 0;
+}
+
+static uint32_t mt_tex_queue(uint32_t w, uint32_t h, int dxt, const void *src, uint32_t bytes,
+                             const Nv2aSampler *s)
+{
+    uint32_t hnd = mt_tex_slot();
+    void *copy = NULL;
+    QTex *q;
+    if (!hnd) return 0;
+    if (src && bytes) {
+        copy = malloc(bytes);
+        if (!copy) { g_mt_tex_used[hnd - 1] = 0; return 0; }
+        memcpy(copy, src, bytes);
+    }
+    q = (QTex *)q_put(Q_TEX_NEW, (uint32_t)sizeof *q);
+    q->h = hnd; q->w = w; q->ht = h; q->dxt = dxt; q->s = *s; q->data = copy;
+    q_send();
+    return hnd;
+}
+
 static uint32_t mt_tex_new(uint32_t w, uint32_t h, const void *rgba, const Nv2aSampler *s)
-{ QSync y; memset(&y, 0, sizeof y); y.what = S_TEX_NEW; y.a = w; y.b = h; y.p = rgba; y.q = s; return q_sync(&y); }
+{
+    uint32_t given = 0, l, wl = w, hl = h, bytes = 0;
+    if (!g_tex_split) {
+        QSync y; memset(&y, 0, sizeof y); y.what = S_TEX_NEW; y.a = w; y.b = h; y.p = rgba; y.q = s;
+        return q_sync(&y);
+    }
+    if (!w || !h || !s) return 0;
+    (void)tex_levels(w, h, rgba, s, &given);
+    for (l = 0; l < given; l++) {
+        bytes += wl * hl * 4u;
+        wl = wl > 1 ? wl / 2 : 1; hl = hl > 1 ? hl / 2 : 1;
+    }
+    return mt_tex_queue(w, h, 0, rgba, bytes, s);
+}
 static uint32_t mt_tex_new_dxt(uint32_t w, uint32_t h, int dxt, const void *blocks, const Nv2aSampler *s)
 {
-    QSync y; memset(&y, 0, sizeof y);
-    y.what = S_TEX_NEW_DXT; y.a = w; y.b = h; y.i = dxt; y.p = blocks; y.q = s;
-    return q_sync(&y);
+    uint32_t bytes = 0;
+    if (!g_tex_split) {
+        QSync y; memset(&y, 0, sizeof y);
+        y.what = S_TEX_NEW_DXT; y.a = w; y.b = h; y.i = dxt; y.p = blocks; y.q = s;
+        return q_sync(&y);
+    }
+    /* The same test this thread would make, so that a texture the device
+     * would refuse is still decoded by the front half instead. */
+    if (!s || !dxt_takes(w, h, dxt, blocks, s, &bytes)) return 0;
+    return mt_tex_queue(w, h, dxt, blocks, bytes, s);
 }
 
 static void mt_tex_free(uint32_t h)
 {
     int u;
     for (u = 0; u < 4; u++) if (g_mt_tex[u] == h) g_mt_tex_set[u] = 0;
+    if (g_tex_split && h > NVK_TEX_SPLIT && h <= NVK_MAX_TEX) g_mt_tex_used[h - 1] = 0;
     q1(Q_TEX_FREE, h);
 }
 static int mt_tex_read(uint32_t h, uint32_t w, uint32_t ht, void *bgra)
@@ -4130,13 +4567,55 @@ static int mt_tex_read(uint32_t h, uint32_t w, uint32_t ht, void *bgra)
     y.what = S_TEX_READ; y.a = h; y.b = w; y.c = ht; y.out = bgra;
     return (int)q_sync(&y);
 }
+/* With the builders (g_async) the walker gives out program handles too, and
+ * answers prog_uses from its own table: the program is made, in order with
+ * the draws, by this thread and its builders. */
+static uint8_t  g_mt_prog_used[NVK_MAX_PROG];
+static uint64_t g_mt_uses[NVK_MAX_PROG];
+static uint32_t g_mt_prog_hint;
 static uint32_t mt_prog_new(const char *v, const char *f, const char *what)
-{ QSync y; memset(&y, 0, sizeof y); y.what = S_PROG_NEW; y.p = v; y.q = f; y.r = what; return q_sync(&y); }
+{
+    extern uint32_t nv2a_seed_building_id(void);
+    uint32_t i, k = NVK_MAX_PROG;
+    QProg *q;
+    char *vc, *fc;
+    if (!g_async) {
+        QSync y; memset(&y, 0, sizeof y); y.what = S_PROG_NEW; y.p = v; y.q = f; y.r = what;
+        return q_sync(&y);
+    }
+    if (!v || !f) return 0;
+    for (i = 0; i < NVK_MAX_PROG; i++) {
+        uint32_t c = (g_mt_prog_hint + i) % NVK_MAX_PROG;
+        if (!g_mt_prog_used[c]) { k = c; break; }
+    }
+    if (k == NVK_MAX_PROG) { LOG("out of program slots\n"); return 0; }
+    vc = strdup(v); fc = strdup(f);
+    if (!vc || !fc) { free(vc); free(fc); return 0; }
+    g_mt_prog_used[k] = 1;
+    g_mt_prog_hint = k + 1;
+    g_mt_uses[k] = uniforms_used(v, f);
+    q = (QProg *)q_put(Q_PROG_NEW, (uint32_t)sizeof *q);
+    q->h = k + 1;
+    /* the state it was translated from: the front half's, now */
+    q->sid = nv2a_seed_building_id();
+    q->uses = g_mt_uses[k];
+    q->v = vc; q->f = fc; q->what = what;
+    q_send();
+    return k + 1;
+}
+static int mt_prog_uses(uint32_t h, int id)
+{
+    if (!g_async) return vk_prog_uses(h, id);
+    if (!h || h > NVK_MAX_PROG || !g_mt_prog_used[h - 1] || id < 0 || id >= NV2A_U_COUNT) return 0;
+    return (int)((g_mt_uses[h - 1] >> id) & 1);
+}
 static void mt_prog_free(uint32_t h)
 {
     if (g_mt_prog == h) g_mt_prog = 0;
+    if (g_async && h && h <= NVK_MAX_PROG) g_mt_prog_used[h - 1] = 0;
     q1(Q_PROG_FREE, h);
 }
+static void mt_draw_hint(int may_skip) { q1(Q_DRAW_HINT, (uint32_t)may_skip); }
 static void mt_prog_use(uint32_t h)
 {
     if (h == g_mt_prog) return;
@@ -4326,6 +4805,10 @@ static int mt_init(void)
     if (!vk_init()) return 0;
     g_q = (uint8_t *)malloc(Q_RING);
     if (!g_q) return 0;
+    /* Textures made in order with the draws (mt_tex_new): set before the
+     * thread starts, and never changed. */
+    { const char *v = getenv("RECOMP_VK_ASYNC_TEX");
+      g_tex_split = !(v && v[0] == '0'); }
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 8u << 20);         /* glslang, at a program's first use */
@@ -4344,7 +4827,7 @@ static const Nv2aGfx g_vulkan_mt = {
     mt_target_new, mt_target_free, mt_target_bind, vk_target_texture,
     mt_target_snapshot, mt_target_read, vk_target_read_depth,
     mt_tex_new, mt_tex_free, mt_tex_read,
-    mt_prog_new, mt_prog_free, vk_prog_uses, mt_prog_use,
+    mt_prog_new, mt_prog_free, mt_prog_uses, mt_prog_use,
     mt_uniform_f, mt_uniform_i,
     mt_texture, mt_state, mt_state_invalidate,
     mt_vertices, mt_draw, mt_clear, mt_present, mt_report,
@@ -4358,6 +4841,7 @@ static const Nv2aGfx g_vulkan_mt = {
     vk_gpu_ms,
     mt_tex_new_dxt,
     mt_target_copy,
+    mt_draw_hint, vk_async_stats,
 };
 
 const Nv2aGfx *nv2a_gfx_vulkan(void)

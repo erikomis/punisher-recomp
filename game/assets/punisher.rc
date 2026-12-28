@@ -1,0 +1,3 @@
+// The Windows executable's icon (Explorer, the Desktop shortcut, Alt-Tab).
+// Drawn by scripts/make_icon.py.
+1 ICON "icon/punisher.ico"

@@ -140,11 +140,19 @@ def create_mac_app_bundle(app_path, bundle_name, bundle_id, exec_script):
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleIconFile</key><string>punisher</string>
 </dict>
 </plist>
 """
     with open(plist_path, "w", encoding="utf-8") as f:
         f.write(plist)
+    # The icon (game/assets/icon/punisher.icns, drawn by scripts/make_icon.py).
+    icns = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "game", "assets", "icon", "punisher.icns")
+    if os.path.isfile(icns):
+        res_dir = os.path.join(app_path, "Contents", "Resources")
+        os.makedirs(res_dir, exist_ok=True)
+        shutil.copyfile(icns, os.path.join(res_dir, "punisher.icns"))
     with open(exec_path, "w", encoding="utf-8") as f:
         f.write(exec_script)
     os.chmod(exec_path, os.stat(exec_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

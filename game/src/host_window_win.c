@@ -327,6 +327,10 @@ int punisher_host_window_main(int (*guest_main)(void))
         fprintf(stderr, "[WINDOW] no Vulkan window (%s); running headless\n", SDL_GetError());
         return guest_main();
     }
+    {
+        extern void punisher_set_window_icon(SDL_Window *win);   /* host_icon.c */
+        punisher_set_window_icon(s_win);
+    }
     SDL_Vulkan_GetDrawableSize(s_win, &w, &h);
     note_refresh();
     fprintf(stderr, "[WINDOW] Vulkan window %dx%d (drawable %dx%d, %d Hz)\n",

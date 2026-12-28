@@ -13,6 +13,9 @@ cmake_minimum_required(VERSION 3.20)
 # ============================================================================
 
 project(punisher_recomp C)
+if(WIN32)
+    enable_language(RC)     # assets/punisher.rc: the .exe's icon
+endif()
 if(APPLE)
     enable_language(OBJC)   # the Metal backend and the Mac window
 endif()
@@ -174,7 +177,7 @@ if(APPLE)
     target_link_libraries(${PROJECT_NAME} PRIVATE punisher_nv2a)
     # The window: SDL + a CAMetalLayer (no SDL renderer, no OpenGL).
     target_sources(${PROJECT_NAME} PRIVATE src/host_window_mac.m src/host_controllers.c src/host_mouse.c
-        src/nv2a_glue.c)
+        src/host_icon.c src/nv2a_glue.c)
     set_source_files_properties(src/host_window_mac.m PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
     find_package(SDL2 REQUIRED)
@@ -300,7 +303,8 @@ if(WIN32)
     # with its own pthread event loop, built with MinGW-w64 + Ninja.
     target_compile_definitions(${PROJECT_NAME} PRIVATE SDL_MAIN_HANDLED)
     target_sources(${PROJECT_NAME} PRIVATE src/host_window_win.c src/host_controllers.c src/host_mouse.c
-        src/nv2a_glue.c src/win32_d3d8_stubs.c
+        src/host_icon.c src/nv2a_glue.c src/win32_d3d8_stubs.c
+        assets/punisher.rc
         ${XBOXRECOMP_DIR}/src/input/keyboard_sdl.c)
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
     target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 Vulkan::Vulkan Threads::Threads winmm)

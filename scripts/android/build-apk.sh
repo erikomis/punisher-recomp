@@ -59,7 +59,10 @@ rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/pack/lib/$ABI" "$HERE/out"
 
 echo "== manifest ($(basename "$BT"), $(basename "$PLATFORM")), $VNAME ($VCODE)"
+# The launcher icon (android/res, drawn by scripts/make_icon.py).
+"$BT/aapt2" compile --dir "$HERE/android/res" -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$HERE/android/AndroidManifest.xml" \
+  "$OUT/res.zip" \
   --version-code "$VCODE" --version-name "$VNAME" \
   --min-sdk-version "$API" --target-sdk-version "$TARGET_API"
 

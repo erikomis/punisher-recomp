@@ -169,6 +169,10 @@ int punisher_host_window_main(int (*guest_main)(void))
     }
     s_win = SDL_CreateWindow("The Punisher", SDL_WINDOWPOS_CENTERED,
                              SDL_WINDOWPOS_CENTERED, 640 * scale, 480 * scale, flags);
+    {
+        extern void punisher_set_window_icon(SDL_Window *win);   /* host_icon.c */
+        punisher_set_window_icon(s_win);
+    }
     view = s_win ? SDL_Metal_CreateView(s_win) : NULL;
     s_layer = view ? (__bridge CAMetalLayer *)SDL_Metal_GetLayer(view) : nil;
     if (!s_layer) {

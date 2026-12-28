@@ -20,6 +20,7 @@
     <!-- extractNativeLibs: libmain.so is large and is opened from a plain
          file. allowBackup off: the data is the user's own disc. -->
     <application android:label="The Punisher"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:isGame="true"

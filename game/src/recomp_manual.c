@@ -591,6 +591,9 @@ void sub_002921A6(void)
  * lifted body and nothing else. PUNISHER_WIDE_CAMERA=0: as before. */
 #include <math.h>
 extern void sub_001722B0_gen(void);
+/* The field of view the title asked for its last full-screen view (fine aim
+ * zooms it from 60 to 35 degrees); sub_0008C8F0's mouse turn reads it. */
+static float s_view_fov;
 int   nv2a_wide_scene(void);
 float nv2a_wide_squeeze(void);
 
@@ -606,6 +609,8 @@ void sub_001722B0(void)
         const char *e = getenv("PUNISHER_WIDE_CAMERA");
         on = !(e && *e == '0');
     }
+    if (MEM32(0xD43B68u) == MEM32(0xD43B58u) && MEM32(0xD43B6Cu) == MEM32(0xD43B5Cu))
+        s_view_fov = MEMF(sp + 8);
     if (!on || !nv2a_wide_scene()) {
         sub_001722B0_gen();
         return;
@@ -649,6 +654,309 @@ void sub_001722B0(void)
     MEMF(sp + 8)    = fov;
     MEMF(0xBA7B9Cu) = asp;
     MEMF(0x519CCCu) = eff;
+}
+
+/* ── The mouse turns the camera ──────────────────────────────────────────
+ *
+ * sub_0008C8F0 is the player's look and move input, once a frame in play
+ * (the player object in eax, the output at [esp+4], [player+0x200]+0x23C):
+ * out+0 is the pitch rate (stick up is negative), out+4 the yaw rate (stick
+ * right is positive), out+0xC..0x14 the move vector. It reads the right
+ * stick through sub_001890A0 (dead zone and curve), scales it (0.6 for yaw,
+ * 0.3 for pitch), ramps it up while the stick is held (to 3.25 times over
+ * 0.4 s), applies the weapon's and aim assist's factors (sub_0008C3F0) and
+ * the invert options. The game then turns the camera by 2 * rate * dt
+ * radians a frame, dt being the frame time at 0x38EBF8 (measured: two
+ * 0.5 s full pushes turned 79.50 degrees for a summed rate * dt of 0.694).
+ *
+ * The mouse is added after all that, to the rates the function wrote: an
+ * angle of a radians this frame is a rate of a / (2 dt). So a count is
+ * always the same angle, whatever the frame time, with no ramp, dead zone or
+ * assist on it; a pad's stick, if one is held too, adds its own turn as
+ * before. The game's pitch limits (+-1 radian) hold, as they act on the
+ * angle after the rate. Outside play (menus, pause, movies) this function is
+ * not called, host_mouse.c sees that and drops the motion.
+ *
+ * Fine aim (the right stick click) zooms the view from 60 to 35 degrees and
+ * leaves the stick's speed as it was (measured: 79.6 degrees per 0.5 s push
+ * both ways). For the mouse a count is made smaller by the zoom, by
+ * tan(fov/2) / tan(30 degrees) (0.546 at 35), so a count moves the picture
+ * as far in fine aim as out of it -- the usual PC zoom sensitivity -- times
+ * PUNISHER_MOUSE_ZOOM_SENS. Only a view narrower than 60 degrees counts as a
+ * zoom.
+ *
+ * PUNISHER_MOUSE_TEST log=<ms> prints a [LOOK] line a frame here: the rates
+ * the game computed, the mouse angle, the rates sent on, the move vector and
+ * the camera matrix at 0xBA7F60. */
+extern void sub_0008C8F0_gen(void);
+#if defined(__ANDROID__)
+static int punisher_mouse_take(float *yaw_deg, float *pitch_deg)
+{
+    *yaw_deg = *pitch_deg = 0.f;
+    return 0;
+}
+static int punisher_mouse_logging(void) { return 0; }
+static float punisher_mouse_zoom_sens(void) { return 1.0f; }
+static int punisher_input_kbm(void) { return 0; }
+static int punisher_mouse_in_play(void) { return 1; }
+static int punisher_prompt_label(int button, int menu, char out[4])
+{
+    (void)button; (void)menu;
+    out[0] = 0;
+    return 0;
+}
+#else
+int punisher_mouse_take(float *yaw_deg, float *pitch_deg);    /* host_mouse.c */
+int punisher_mouse_logging(void);
+float punisher_mouse_zoom_sens(void);
+int punisher_input_kbm(void);
+int punisher_mouse_in_play(void);
+int punisher_prompt_label(int button, int menu, char out[4]);
+#endif
+
+void sub_0008C8F0(void)
+{
+    const uint32_t obj = g_eax;
+    const uint32_t out = MEM32(g_esp + 4);
+    const float k = 0.017453292f;          /* degrees to radians */
+    float dt, yaw = 0.f, pitch = 0.f, y0, p0;
+
+    sub_0008C8F0_gen();
+    y0 = MEMF(out + 4u);
+    p0 = MEMF(out);
+    dt = MEMF(0x38EBF8u);
+    if (dt > 1e-4f && dt < 0.5f && punisher_mouse_take(&yaw, &pitch)) {
+        if (s_view_fov > 1.0f && s_view_fov < 59.5f) {
+            const float zoom = tanf(s_view_fov * k * 0.5f) / 0.57735027f    /* tan 30 deg */
+                             * punisher_mouse_zoom_sens();
+            yaw *= zoom;
+            pitch *= zoom;
+        }
+        MEMF(out + 4u) = y0 + yaw * k / (2.0f * dt);
+        MEMF(out)      = p0 - pitch * k / (2.0f * dt);
+    }
+    if (punisher_mouse_logging()) {
+        struct timespec ts;
+        const uint32_t m = 0xBA7F60u;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        fprintf(stderr, "[LOOK] t=%lu dt=%.4f stick %.4f %.4f mouse %.3f %.3f out %.4f %.4f"
+                " move %.3f %.3f %.3f fov %.2f obj %08X m %.5f %.5f %.5f | %.5f %.5f %.5f | %.5f %.5f %.5f\n",
+                (unsigned long)ts.tv_sec * 1000ul + (unsigned long)(ts.tv_nsec / 1000000),
+                (double)dt, (double)y0, (double)p0, (double)yaw, (double)pitch,
+                (double)MEMF(out + 4u), (double)MEMF(out),
+                (double)MEMF(out + 0xCu), (double)MEMF(out + 0x10u), (double)MEMF(out + 0x14u),
+                (double)s_view_fov, obj, (double)MEMF(m), (double)MEMF(m + 4u), (double)MEMF(m + 8u),
+                (double)MEMF(m + 0x10u), (double)MEMF(m + 0x14u), (double)MEMF(m + 0x18u),
+                (double)MEMF(m + 0x20u), (double)MEMF(m + 0x24u), (double)MEMF(m + 0x28u));
+    }
+}
+
+/* ── Button prompts for the keyboard and mouse ───────────────────────────
+ *
+ * The title shows a pad button as one character of its fonts: 0x82 is the A
+ * button's picture, 0x85 B, and so on (the font atlas holds the pictures).
+ * Every prompt takes that character from one of fourteen tiny strings in
+ * .rdata: sub_000A2EA0 turns a button number of the binding table into one
+ * of them (for "$PRESS_GRAB$", "Press %s" with the button bound to the
+ * action), and the menus' legends ("A Select  B Back") draw two of them
+ * directly. So while the keyboard and mouse are in use (host_mouse.c says
+ * which device was used last) those strings hold the bound key instead --
+ * "[E]", "SPC", "LMB", at most three characters, which is the room each one
+ * has -- and with a controller their picture again. Since every prompt is
+ * made from them, a prompt's text and width are worked out from the same
+ * string, and lines and centring stay right.
+ *
+ * Prompts in play and in menus can differ: in a menu the left mouse button
+ * is A and Esc is B (host_mouse.c's bindings), so the legend reads "LMB
+ * Select  ESC Back", while in play A is E. A prompt formatted in play keeps
+ * the play keys while the message box it is in stands (they work there too).
+ *
+ * The strings that name a trigger or a stick click in words ("Pull the Right
+ * Trigger", #25 to #29 and #644 of strings.tbl, in English or the PT-BR
+ * mod's Portuguese) are rewritten in place to "Press LMB" and the like when
+ * the new text fits, and put back for a controller; any other text in those
+ * places (another language, another version) is left alone.
+ *
+ * The strings are checked once against the bytes the retail XBE has; if any
+ * differs nothing is touched. The swap runs on the game's thread, from the
+ * token expander (sub_0009C6D0) and the two text drawers (sub_00178940,
+ * sub_00178B70), so it is in place before a prompt is formatted or drawn. */
+extern void sub_0009C6D0_gen(void);     /* "$PRESS_GRAB$" and the like into text */
+extern void sub_00178940_gen(void);     /* draws a string */
+extern void sub_00178B70_gen(void);     /* draws a string, the other way */
+
+static const uint32_t s_glyph_at[16] = {
+    0x3752D4u, 0x3752DCu, 0x3752D0u, 0x3752D8u, 0x3752C8u, 0x3752CCu, 0x3752E4u, 0x3752E0u,
+    0x374E60u, 0x374E50u, 0x374E40u, 0x374E30u, 0, 0, 0x3752ECu, 0x3752E8u,
+};
+static const uint8_t s_glyph_char[16] = {
+    0x82, 0x85, 0x83, 0x84, 0x86, 0x87, 0x88, 0x8A, 0x8D, 0x8E, 0x90, 0x8F, 0, 0, 0x89, 0x8B,
+};
+
+/* strings.tbl entries that name a button in words: number, the game's
+ * button, the English and the PT-BR text, and how to say it with a key. */
+typedef struct {
+    int n, button;
+    const char *en, *pt, *en_new, *pt_new;
+    uint32_t at;            /* where the text is (0: not found or not ours) */
+    int pt_lang;
+    char orig[48];
+} PromptText;
+static PromptText s_texts[] = {
+    { 25, 7,  "Pull the Right Trigger", "Puxe o Gatilho Direito", "Press %s", "Pressione %s", 0, 0, "" },
+    { 26, 6,  "Pull the Left Trigger", "Puxe o Gatilho Esquerdo", "Press %s", "Pressione %s", 0, 0, "" },
+    { 27, 15, "Click the Right Thumbstick", "Clique no Anal\xF3gico Direito", "Press %s", "Pressione %s", 0, 0, "" },
+    { 28, 14, "Click the Left Thumbstick", "Clique no Anal\xF3gico Esquerdo", "Press %s", "Pressione %s", 0, 0, "" },
+    { 29, 9,  "Press the down directional button", "Pressione o direcional para baixo", "Press %s", "Pressione %s", 0, 0, "" },
+    { 644, 6, "Pull and hold the Left Trigger", "Segure o Gatilho Esquerdo", "Hold %s", "Segure %s", 0, 0, "" },
+};
+#define STRINGS_TABLE 0x477DC0u         /* pointers to strings.tbl's texts; [24] is 0x477E20 */
+#define STRINGS_COUNT 0x4789C8u         /* how many were read (the expander checks > 24) */
+
+static int guest_str_eq(uint32_t at, const char *s)
+{
+    size_t i;
+    for (i = 0; s[i]; i++)
+        if (MEM8(at + (uint32_t)i) != (uint8_t)s[i])
+            return 0;
+    return MEM8(at + (uint32_t)i) == 0;
+}
+
+static void guest_str_put(uint32_t at, const char *s, size_t room)
+{
+    size_t i;
+    for (i = 0; i + 1 < room && s[i]; i++)
+        MEM8(at + (uint32_t)i) = (uint8_t)s[i];
+    for (; i < room; i++)
+        MEM8(at + (uint32_t)i) = 0;
+}
+
+static void prompt_sync(void)
+{
+    static int ok = -1, applied = -1, gen_seen = -1, texts_found;
+    int mode, gen;
+    char lab[4];
+
+    if (ok < 0) {
+        ok = 1;
+        for (int b = 0; b < 16; b++)
+            if (s_glyph_at[b] && (MEM8(s_glyph_at[b]) != s_glyph_char[b] || MEM8(s_glyph_at[b] + 1u)
+                                  || MEM8(s_glyph_at[b] + 2u) || MEM8(s_glyph_at[b] + 3u)))
+                ok = 0;
+        fprintf(stderr, "[PROMPT] button pictures %s\n", ok ? "found: keys are shown for the keyboard"
+                : "not as expected: prompts left alone");
+    }
+    if (!ok)
+        return;
+    /* The texts in words: once strings.tbl is in (it is read at the start). */
+    if (!texts_found && MEM32(STRINGS_COUNT) > 24u && MEM32(STRINGS_COUNT) < 20000u) {
+        texts_found = 1;
+        for (size_t i = 0; i < sizeof s_texts / sizeof s_texts[0]; i++) {
+            PromptText *t = &s_texts[i];
+            uint32_t p;
+            if ((uint32_t)t->n >= MEM32(STRINGS_COUNT))
+                continue;
+            p = MEM32(STRINGS_TABLE + 4u * (uint32_t)t->n);
+            if (p < 0x10000u || p >= 0x08000000u)
+                continue;
+            if (guest_str_eq(p, t->en)) t->pt_lang = 0;
+            else if (guest_str_eq(p, t->pt)) t->pt_lang = 1;
+            else continue;
+            t->at = p;
+            snprintf(t->orig, sizeof t->orig, "%s", t->pt_lang ? t->pt : t->en);
+            texts_found++;
+        }
+        fprintf(stderr, "[PROMPT] %d of %d button names in words found in strings.tbl\n",
+                texts_found - 1, (int)(sizeof s_texts / sizeof s_texts[0]));
+    }
+    mode = punisher_input_kbm() ? (punisher_mouse_in_play() ? 1 : 2) : 0;
+    gen = punisher_prompt_label(0, 0, lab);
+    if (mode == applied && gen == gen_seen)
+        return;
+    applied = mode;
+    gen_seen = gen;
+    for (int b = 0; b < 16; b++) {
+        if (!s_glyph_at[b])
+            continue;
+        lab[0] = 0;
+        if (mode)
+            punisher_prompt_label(b, mode == 2, lab);
+        if (lab[0])
+            guest_str_put(s_glyph_at[b], lab, 4);
+        else {
+            char g[2] = { (char)s_glyph_char[b], 0 };
+            guest_str_put(s_glyph_at[b], g, 4);
+        }
+    }
+    for (size_t i = 0; i < sizeof s_texts / sizeof s_texts[0]; i++) {
+        PromptText *t = &s_texts[i];
+        size_t room;
+        char text[64];
+        if (!t->at)
+            continue;
+        room = strlen(t->orig) + 1;
+        lab[0] = 0;
+        if (mode)
+            punisher_prompt_label(t->button, mode == 2, lab);
+        if (lab[0])
+            snprintf(text, sizeof text, t->pt_lang ? t->pt_new : t->en_new, lab);
+        if (lab[0] && strlen(text) < room)
+            guest_str_put(t->at, text, room);
+        else
+            guest_str_put(t->at, t->orig, room);
+    }
+    if (getenv("PUNISHER_MOUSE_TEST")) {
+        char a[5], b[5], x[5], y[5], rt[5];
+        for (int i = 0; i < 4; i++) {
+            a[i] = (char)MEM8(0x3752D4u + (uint32_t)i); b[i] = (char)MEM8(0x3752DCu + (uint32_t)i);
+            x[i] = (char)MEM8(0x3752D0u + (uint32_t)i); y[i] = (char)MEM8(0x3752D8u + (uint32_t)i);
+            rt[i] = (char)MEM8(0x3752E0u + (uint32_t)i);
+        }
+        a[4] = b[4] = x[4] = y[4] = rt[4] = 0;
+        fprintf(stderr, "[PROMPT] %s: A=\"%s\" B=\"%s\" X=\"%s\" Y=\"%s\" RT=\"%s\" (texts in words: %d)\n",
+                mode == 0 ? "controller pictures" : mode == 1 ? "keys (play)" : "keys (menu)",
+                mode ? a : "pic", mode ? b : "pic", mode ? x : "pic", mode ? y : "pic",
+                mode ? rt : "pic", texts_found ? texts_found - 1 : 0);
+    }
+}
+
+/* The binding table once, for the log (PUNISHER_MOUSE_TEST): the button of
+ * each action, [0xBA7A08]+0x224, 16 bytes an action from +0x28. */
+static void bindings_dump(void)
+{
+    static int done;
+    uint32_t base;
+    if (done || !getenv("PUNISHER_MOUSE_TEST") || !punisher_mouse_in_play())
+        return;
+    done = 1;
+    base = MEM32(0xBA7A08u);
+    if (base < 0x10000u || base >= 0x08000000u)
+        return;
+    base += 0x224u;
+    for (uint32_t a = 0; a < 40; a++) {
+        uint32_t e = base + 0x28u + a * 16u;
+        fprintf(stderr, "[BIND] action %2u: %08X %08X %08X %08X\n", a,
+                MEM32(e), MEM32(e + 4u), MEM32(e + 8u), MEM32(e + 12u));
+    }
+}
+
+void sub_0009C6D0(void)
+{
+    prompt_sync();
+    sub_0009C6D0_gen();
+}
+
+void sub_00178940(void)
+{
+    prompt_sync();
+    bindings_dump();
+    sub_00178940_gen();
+}
+
+void sub_00178B70(void)
+{
+    prompt_sync();
+    sub_00178B70_gen();
 }
 
 /* ── The HUD at the screen's edges, in widescreen ────────────────────────

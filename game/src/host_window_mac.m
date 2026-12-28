@@ -34,6 +34,9 @@ void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
 int  punisher_quit_held(void);       /* Start+Back held 2 s */
+void punisher_mouse_init(SDL_Window *win);            /* host_mouse.c */
+void punisher_mouse_event(const SDL_Event *ev);
+void punisher_mouse_fullscreen_changed(int fullscreen);
 
 static SDL_Window   *s_win;
 static CAMetalLayer *s_layer;
@@ -192,6 +195,7 @@ int punisher_host_window_main(int (*guest_main)(void))
     xbox_InputSetMainPump(1);
     xbox_InputSdlInit();
     punisher_controllers_init();
+    punisher_mouse_init(s_win);
     if (!start_guest()) {
         fprintf(stderr, "[WINDOW] cannot start the guest thread\n");
         return 1;
@@ -207,6 +211,7 @@ int punisher_host_window_main(int (*guest_main)(void))
             continue;
         do {
             xbox_InputSdlEvent(&ev);
+            punisher_mouse_event(&ev);
             punisher_controllers_event(&ev);
             if (ev.type == SDL_QUIT)
                 quit = 1;
@@ -237,6 +242,7 @@ int punisher_host_window_main(int (*guest_main)(void))
                 Uint32 fs = SDL_GetWindowFlags(s_win) & SDL_WINDOW_FULLSCREEN_DESKTOP;
                 SDL_SetWindowFullscreen(s_win, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
                 layer_fit();
+                punisher_mouse_fullscreen_changed(!fs);
             }
         } while (SDL_PollEvent(&ev));
     }

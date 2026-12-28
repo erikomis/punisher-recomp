@@ -36,7 +36,7 @@ O que já foi feito e o que vem a seguir está no [ROADMAP.pt-BR.md](ROADMAP.pt-
 | Cutscenes no motor do jogo | ✅ os personagens aparecem (skinning de função fixa) |
 | Primeira fase: andar, câmera, atirar, HUD | ✅ |
 | Áudio (música, efeitos, vozes) | ✅ limpo nos menus e no gameplay. Alguns momentos altos do vídeo de abertura estouram rapidinho |
-| Teclado | ✅ funciona como controle por padrão |
+| Mouse e teclado (Mac, Windows) | ✅ mira com o mouse (gira a câmera diretamente), teclas da versão de PC, avisos com as teclas, ligados por padrão, junto com um controle |
 | Controles (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ suportados via SDL2, mas ainda não testados com controle de verdade |
 | Estabilidade | ✅ o travamento do Start/vibração foi corrigido (a resposta do USB corria junto com o jogo; a trava DISPATCH do toolkit está ligada). Seis testes longos no Mac, 3×400 s pausando sem parar e 3×11 min jogando, todos limpos |
 | Fases seguintes | ❓ ainda não jogadas |
@@ -169,18 +169,52 @@ No Windows, pelo mesmo shell MSYS2: `scripts/run_windows.sh`. Configurações,
 saves, logs e cache de shaders ficam em `%APPDATA%\punisher-recomp`; veja
 [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md).
 
-**Teclado.** Ao conectar um controle, ele assume, e o teclado continua
-funcionando junto.
+**Mouse e teclado** (Mac e Windows). O mouse mira assim que a janela do
+jogo tem o foco, e o ponteiro fica escondido, em janela ou em tela cheia.
+Ele gira a câmera diretamente, sempre o mesmo ângulo para o mesmo
+movimento, seja qual for a velocidade, dentro dos limites de cima e de
+baixo do próprio jogo; na mira fina a imagem aproxima e o mouse gira menos
+junto, então move a imagem o mesmo tanto de antes. Trocar de app (Cmd-Tab,
+Alt-Tab) ou minimizar devolve o ponteiro; ao voltar, o jogo pega de novo.
+Um controle continua funcionando junto, e mexer o mouse num menu não faz
+nada. Os avisos de botão seguem o último aparelho usado: com teclado e
+mouse o jogo mostra as teclas (`[E]`, `SPC`, `LMB` ...) onde mostraria A,
+B ou X, e volta aos botões do Xbox assim que você mexe num controle. As
+teclas valem pela posição: num teclado AZERTY, W A S D é Z Q S D (os
+avisos dão o nome das teclas do seu layout).
 
-| Ação | Tecla |
-|---|---|
-| Andar (analógico esquerdo) | W A S D |
-| Olhar / mirar (analógico direito) | I J K L |
-| A / B / X / Y | Z / X / C / V |
-| Gatilho esquerdo / direito (o direito atira) | 1 / 3 |
-| Black / White | E / Q |
-| Start / Back | Enter / Backspace |
-| Direcional | setas |
+O layout segue o padrão da própria versão de PC (2005) onde o jogo de Xbox
+tem a ação:
+
+| Ação | Tecla | Controle Xbox |
+|---|---|---|
+| Andar | W A S D | analógico esquerdo |
+| Olhar / mirar | mouse | analógico direito |
+| Atirar | botão esquerdo do mouse ou Ctrl esquerdo | gatilho direito |
+| Tiro alternativo / arremessar | botão direito do mouse ou Z | gatilho esquerdo |
+| Esquivar | Espaço | B |
+| Agarrar, usar, recarregar | E ou R | A |
+| Execução rápida, interrogar | Q | X |
+| Modo Carnificina, soltar, ajuda | Tab (também N, F1) | Y |
+| Trocar armas, pegar arma | G ou X | Black / White |
+| Agachar | C | clique do analógico esquerdo |
+| Mira precisa | F ou botão do meio do mouse | clique do analógico direito |
+| Pistola / próxima arma | 1 / 3, roda para cima / baixo, setas | direcional cima / baixo |
+| Fuzil | 2 ou 4, setas | direcional esquerda / direita |
+| Pausar | Esc ou Enter | Start |
+| Voltar | Backspace | Back |
+
+Nos menus o botão esquerdo do mouse escolhe (A) e o direito ou o Esc volta
+(B); setas, E, Espaço e Enter também funcionam. O que cada tecla faz é
+decidido quando você aperta, então o Esc que abre o menu de pausa não o
+fecha junto. Interrogatórios e o guindaste usam o analógico para cima e
+para baixo: W e S.
+
+`PUNISHER_KEYS=pad` volta o teclado a ser um controle no estilo dos
+emuladores (o mouse continua mirando): W A S D analógico esquerdo, I J K L
+analógico direito, Z X C V = A B X Y, 1 / 3 gatilho esquerdo / direito,
+E / Q Black / White, Enter / Backspace Start / Back, setas direcional,
+Shift / Ctrl cliques dos analógicos.
 
 No controle, os botões seguem a posição: o X do PlayStation é o A. Black e
 White ficam em LB e RB. No DualShock 4 e no DualSense, a barra de luz fica
@@ -201,6 +235,12 @@ No Android o jogo também sai da lista de apps recentes.
 | `PUNISHER_SMAA` | `0` | `1` liga o SMAA. |
 | `PUNISHER_LANG` | `pt-br` | `pt-br` joga com a tradução para português do Brasil (montada a partir do disco na primeira vez), `en` no inglês original. |
 | `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais (experimental). |
+| `PUNISHER_MOUSE` | `1` | `0` desliga a mira com o mouse (Mac e Windows). |
+| `PUNISHER_MOUSE_SENS` | `1` | Sensibilidade do mouse, de 0.01 a 20: em 1, cada contagem gira a câmera 0,05°, ou 360° em uns 23 cm a 800 dpi. |
+| `PUNISHER_MOUSE_INVERT` | `0` | `1`: empurrar o mouse para a frente olha para baixo. |
+| `PUNISHER_MOUSE_SENS_Y` | `1` | Sensibilidade vertical, um múltiplo de `PUNISHER_MOUSE_SENS`. |
+| `PUNISHER_MOUSE_ZOOM_SENS` | `1` | Mira precisa: `1` move a imagem o mesmo tanto que sem zoom; `0.5` metade. |
+| `PUNISHER_KEYS` | `pc` | `pc` é o layout acima; `pad`, o teclado como controle no estilo dos emuladores. |
 | `RECOMP_GL_ANISO` | `16` | Nível do filtro anisotrópico. |
 | `PUNISHER_WINDOW_SCALE` | | Tamanho da janela, em múltiplos de 640×480. |
 | `PUNISHER_CONTROLLER_DB` | | Mapeamentos extras de controle para o SDL (formato gamecontrollerdb.txt). |
@@ -277,6 +317,7 @@ detalhes estão em comentários no próprio código.
 | `RECOMP_GL_DRAW_LOG=<n>` | Uma linha por draw num frame com pelo menos n draws. Use com `RECOMP_GL_DRAW_LOG_SEC`. |
 | `RECOMP_GL_FF_NOSKIN=1` | Desliga o skinning de função fixa, para comparar. |
 | `RECOMP_GL_PRESENT_LOG=1` | Mostra qual superfície está sendo exibida. |
+| `PUNISHER_MOUSE_TEST=<roteiro>` | Mouse e teclas sintéticos numa linha do tempo (`<ms>:m=dx,dy`, `b=l+`, `w=1`, `k=Space+`, `pad=<hex>`, `waitplay`, `log=<ms>` ...; veja `game/src/host_mouse.c`), para testes. Com ele, o mouse de verdade nunca é capturado. |
 | `RECOMP_PAD_LIVE=<arquivo>` | Controla o pad por um arquivo: acrescente nomes de botão como `a`, `start` ou `lup:1000` enquanto o jogo roda. |
 | `RECOMP_AUDIO_WAV=<arquivo>` | Grava a saída de áudio. |
 | `RECOMP_MUTE=1` | Silencia a saída de som. |

@@ -167,6 +167,12 @@ apply_settings() {
             aniso) case "$v" in 1|2|4|8|16) setenv_default RECOMP_GL_ANISO "$v" ;; esac ;;
             widescreen) case "$v" in 0|1) setenv_default RECOMP_WIDESCREEN "$v" ;; esac ;;
             mute) case "$v" in 0|1) setenv_default RECOMP_MUTE "$v" ;; esac ;;
+            mouse) case "$v" in 0|1) setenv_default PUNISHER_MOUSE "$v" ;; esac ;;
+            mouse_sens) case "$v" in [0-9]|[0-9].[0-9]|[0-9].[0-9][0-9]|1[0-9]) setenv_default PUNISHER_MOUSE_SENS "$v" ;; esac ;;
+            mouse_invert) case "$v" in 0|1) setenv_default PUNISHER_MOUSE_INVERT "$v" ;; esac ;;
+            mouse_sens_y) case "$v" in [0-9]|[0-9].[0-9]|[0-9].[0-9][0-9]) setenv_default PUNISHER_MOUSE_SENS_Y "$v" ;; esac ;;
+            mouse_zoom_sens) case "$v" in [0-9]|[0-9].[0-9]|[0-9].[0-9][0-9]) setenv_default PUNISHER_MOUSE_ZOOM_SENS "$v" ;; esac ;;
+            keys) case "$v" in pc|pad) setenv_default PUNISHER_KEYS "$v" ;; esac ;;
             language) case "$v" in en|EN) setenv_default PUNISHER_LANG en ;;
                                    pt-br|pt-BR|ptbr|pt) setenv_default PUNISHER_LANG pt-br ;; esac ;;
         esac

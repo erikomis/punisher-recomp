@@ -52,11 +52,15 @@
         "aniso": "16",
         "widescreen": "0",
         "mute": "0",
-        "language": "en"
+        "language": "en",
+        "mouse": "1",
+        "mouse_sens": "1",
+        "mouse_invert": "0",
+        "keys": "pc"
       }
     }
   ],
-  "groups": [{ "id": "Language" }, { "id": "Display" }, { "id": "Picture" }, { "id": "Sound" }],
+  "groups": [{ "id": "Language" }, { "id": "Display" }, { "id": "Picture" }, { "id": "Sound" }, { "id": "Controls" }],
   "settings": [
     {
       "id": "language",
@@ -179,6 +183,58 @@
         { "label": "Muted", "set": { "mute": "1" } }
       ],
       "defaults": { "mute": "0" }
+    },
+    {
+      "id": "mouse",
+      "label": "Mouse aim",
+      "group": "Controls",
+      "help": "On a computer: click in the game's window and the mouse turns the camera and aims, the left button fires and the right button fires the other hand (or throws a grenade). Esc gives the mouse back. A controller keeps working either way.",
+      "choices": [
+        { "label": "On", "set": { "mouse": "1" } },
+        { "label": "Off", "set": { "mouse": "0" } }
+      ],
+      "defaults": { "mouse": "1" }
+    },
+    {
+      "id": "mouse_sens",
+      "label": "Mouse sensitivity",
+      "group": "Controls",
+      "help": "How far the camera turns for the same mouse movement. 1x turns all the way round in about 23 cm at 800 dpi.",
+      "choices": [
+        { "label": "0.25x", "set": { "mouse_sens": "0.25" } },
+        { "label": "0.5x", "set": { "mouse_sens": "0.5" } },
+        { "label": "0.75x", "set": { "mouse_sens": "0.75" } },
+        { "label": "1x", "set": { "mouse_sens": "1" } },
+        { "label": "1.5x", "set": { "mouse_sens": "1.5" } },
+        { "label": "2x", "set": { "mouse_sens": "2" } },
+        { "label": "3x", "set": { "mouse_sens": "3" } },
+        { "label": "4x", "set": { "mouse_sens": "4" } }
+      ],
+      "defaults": { "mouse_sens": "1" },
+      "when": { "mouse": "1" }
+    },
+    {
+      "id": "mouse_invert",
+      "label": "Invert mouse",
+      "group": "Controls",
+      "help": "Inverted: moving the mouse forward looks down, like a flight stick.",
+      "choices": [
+        { "label": "Normal", "set": { "mouse_invert": "0" } },
+        { "label": "Inverted", "set": { "mouse_invert": "1" } }
+      ],
+      "defaults": { "mouse_invert": "0" },
+      "when": { "mouse": "1" }
+    },
+    {
+      "id": "keys",
+      "label": "Keyboard layout",
+      "group": "Controls",
+      "help": "PC: W A S D to move, Space to dive, E or R to grab, use and reload, F for a quick kill or an interrogation, Q for Slaughter Mode, X to pick up a weapon, Ctrl to crouch, the wheel or 1 to 4 to change weapons, Esc to pause. Pad: the keyboard as an Xbox pad, as before (Z X C V are A B X Y, I J K L look around).",
+      "choices": [
+        { "label": "PC", "set": { "keys": "pc" } },
+        { "label": "Pad (emulator style)", "set": { "keys": "pad" } }
+      ],
+      "defaults": { "keys": "pc" }
     }
   ],
   "saves": [

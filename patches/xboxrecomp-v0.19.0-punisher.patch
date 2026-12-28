@@ -113,7 +113,7 @@ index bd36f2a..e5af96a 100644
                  right = 0.0f;
                  for (int b = 0; b < NUM_MIXBINS; ++b) {
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..f3346c6 100644
+index 5175387..49ca787 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -48,6 +48,24 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
@@ -141,7 +141,37 @@ index 5175387..f3346c6 100644
  /* ======================================================================== */
  #if defined(_WIN32)
  /* ====================  XInput backend  ================================== */
-@@ -300,8 +318,16 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -85,12 +103,15 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+         if (dwPort == 0) {
+             /* Keyboard and mouse stand in for an absent pad, so the game is
+              * playable with no controller plugged in. */
+-            int kb;
++            int kb, ov;
+             memset(pState, 0, sizeof *pState);
+             kb = xbox_InputKeyboardPoll(pState);
+             if (mkb_merge(dwPort, pState))
+                 g_controller_connected[dwPort] = TRUE;
+-            if (kb || mkb_enabled())
++            /* The host's own controls (a mouse layer, say), as on the SDL
++             * backend. */
++            ov = overlay_merge(pState);
++            if (kb || ov || mkb_enabled())
+                 return ERROR_SUCCESS;
+         }
+         return result;
+@@ -128,8 +149,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+ 
+     /* Mouse+keyboard merges on top of a real pad too: the mouse owns the
+      * aim stick while it is moving, WASD owns movement while held. */
+-    if (dwPort == 0)
++    if (dwPort == 0) {
+         mkb_merge(dwPort, pState);
++        overlay_merge(pState);
++    }
+ 
+     return ERROR_SUCCESS;
+ }
+@@ -300,8 +323,16 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      SDL_GameController *c = controller_for_port_locked(dwPort);
      if (!c) {
          SDL_UnlockJoysticks();
@@ -160,7 +190,7 @@ index 5175387..f3346c6 100644
          return ERROR_DEVICE_NOT_CONNECTED;
      }
  
-@@ -348,8 +374,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -348,8 +379,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
      SDL_UnlockJoysticks();
  

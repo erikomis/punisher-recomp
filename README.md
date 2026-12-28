@@ -37,7 +37,7 @@ What is done and what comes next is in [ROADMAP.md](ROADMAP.md).
 | In-engine cutscenes | ✅ characters render (fixed-function skinning) |
 | First level: movement, camera, shooting, HUD | ✅ |
 | Audio (music, effects, voices) | ✅ clean in menus and gameplay. Some loud moments of the intro movie clip briefly |
-| Keyboard | ✅ works as the pad by default |
+| Mouse and keyboard (Mac, Windows) | ✅ mouse aim (turns the camera directly), the PC version's key layout, key prompts, on by default, beside a controller |
 | Controllers (Xbox, PlayStation, Switch Pro, 8BitDo, MFi) | ⚠️ supported through SDL2, but not yet tested on real hardware |
 | Stability | ✅ the Start/rumble hang is fixed (the USB completion raced the title; the toolkit's DISPATCH gate is on). Six long runs on the Mac, 3×400 s pausing non-stop and 3×11 min of play, all clean |
 | Later levels | ❓ not played yet |
@@ -169,18 +169,51 @@ On Windows, from the same MSYS2 shell: `scripts/run_windows.sh`. Settings,
 saves, logs and shader caches go under `%APPDATA%\punisher-recomp`; see
 [docs/WINDOWS_NOTES.md](docs/WINDOWS_NOTES.md).
 
-**Keyboard.** Plug in a controller and it takes over. The keyboard keeps
-working alongside it.
+**Mouse and keyboard** (Mac and Windows). The mouse aims as soon as the
+game's window has the focus, and the pointer stays hidden, in a window or
+in full screen. It turns the camera directly, by the same angle for the
+same movement however fast you move it, inside the game's own up/down
+limits; in fine aim the view zooms in and the mouse turns less with it, so
+it moves the picture as far as before. Switching to another app (Cmd-Tab,
+Alt-Tab) or minimising gives the pointer back; coming back takes it again.
+A controller keeps working alongside, and moving the mouse in a menu does
+nothing. The button prompts follow the device you used last: with the
+keyboard and mouse the game shows the keys (`[E]`, `SPC`, `LMB` ...) where
+it would show A, B or X, and the Xbox buttons again as soon as you touch a
+controller. Keys go by their position, so on an AZERTY keyboard W A S D is
+Z Q S D (the prompts name the keys of your layout).
 
-| Action | Key |
-|---|---|
-| Move (left stick) | W A S D |
-| Look / aim (right stick) | I J K L |
-| A / B / X / Y | Z / X / C / V |
-| Left / right trigger (right trigger fires) | 1 / 3 |
-| Black / White | E / Q |
-| Start / Back | Enter / Backspace |
-| D-pad | arrow keys |
+The layout follows the PC version's own defaults (2005) wherever the Xbox
+game has the action:
+
+| Action | Key | Xbox pad |
+|---|---|---|
+| Move | W A S D | left stick |
+| Look / aim | mouse | right stick |
+| Fire | left mouse button or left Ctrl | right trigger |
+| Alternate fire / throw | right mouse button or Z | left trigger |
+| Dodge | Space | B |
+| Grab, use, reload | E or R | A |
+| Quick kill, interrogate | Q | X |
+| Slaughter Mode, release, help | Tab (also N, F1) | Y |
+| Swap weapons, pick up | G or X | Black / White |
+| Crouch | C | left stick click |
+| Fine aim | F or middle mouse button | right stick click |
+| Pistol / next weapon | 1 / 3, wheel up / down, arrows | d-pad up / down |
+| Rifle | 2 or 4, arrows | d-pad left / right |
+| Pause | Esc or Enter | Start |
+| Back | Backspace | Back |
+
+In menus the left mouse button chooses (A) and the right button or Esc goes
+back (B); the arrow keys, E, Space and Enter work there too. Which of the two
+a key means is fixed when you press it, so the Esc that opens the pause menu
+does not also close it. Interrogations and the crane use the stick up and
+down: W and S.
+
+`PUNISHER_KEYS=pad` puts back the keyboard as an emulator-style pad (the
+mouse still aims): W A S D left stick, I J K L right stick, Z X C V = A B X Y,
+1 / 3 left / right trigger, E / Q Black / White, Enter / Backspace Start /
+Back, arrows d-pad, Shift / Ctrl the stick clicks.
 
 On a controller, buttons map by position, so a PlayStation Cross is A.
 Black and White are LB and RB. On DualShock 4 and DualSense pads the light
@@ -201,6 +234,12 @@ game also leaves the recents list.
 | `PUNISHER_SMAA` | `0` | `1` turns SMAA on. |
 | `PUNISHER_LANG` | `pt-br` | `pt-br` plays the Brazilian Portuguese translation (built from the disc on first run), `en` the original English. |
 | `PUNISHER_WIDESCREEN` | `0` | `1` widens the picture to 16:9, with no black bars at the sides (experimental). |
+| `PUNISHER_MOUSE` | `1` | `0` turns mouse aiming off (Mac and Windows). |
+| `PUNISHER_MOUSE_SENS` | `1` | Mouse sensitivity, 0.01 to 20: at 1 a count turns the camera 0.05°, so 360° is about 23 cm at 800 dpi. |
+| `PUNISHER_MOUSE_INVERT` | `0` | `1`: moving the mouse forward looks down. |
+| `PUNISHER_MOUSE_SENS_Y` | `1` | Up/down sensitivity, a multiple of `PUNISHER_MOUSE_SENS`. |
+| `PUNISHER_MOUSE_ZOOM_SENS` | `1` | Fine aim: `1` moves the picture as far per movement as without zoom; `0.5` half that. |
+| `PUNISHER_KEYS` | `pc` | `pc` is the layout above; `pad` the keyboard as an emulator-style pad. |
 | `RECOMP_GL_ANISO` | `16` | Anisotropic filtering level. |
 | `PUNISHER_WINDOW_SCALE` | | Window size as a multiple of 640×480. |
 | `PUNISHER_CONTROLLER_DB` | | Extra SDL controller mappings (gamecontrollerdb.txt format). |
@@ -275,6 +314,7 @@ These are useful when something looks wrong:
 | `RECOMP_GL_DRAW_LOG=<n>` | Logs one line per draw for a frame that has at least n draws. Combine with `RECOMP_GL_DRAW_LOG_SEC`. |
 | `RECOMP_GL_FF_NOSKIN=1` | Disables fixed-function skinning, for A/B comparison. |
 | `RECOMP_GL_PRESENT_LOG=1` | Reports which surface is presented. |
+| `PUNISHER_MOUSE_TEST=<script>` | Synthetic mouse and key input on a timeline (`<ms>:m=dx,dy`, `b=l+`, `w=1`, `k=Space+`, `pad=<hex>`, `waitplay`, `log=<ms>` ...; see `game/src/host_mouse.c`), for tests. The real mouse is never captured while it is set. |
 | `RECOMP_PAD_LIVE=<file>` | Drives the pad from a file: append button names such as `a`, `start` or `lup:1000` while the game runs. |
 | `RECOMP_AUDIO_WAV=<file>` | Records the audio output. |
 | `RECOMP_MUTE=1` | Silences the output device. |

@@ -171,7 +171,7 @@ if(APPLE)
     target_compile_options(punisher_nv2a PRIVATE -O2 -g -Wno-unused-parameter)
     target_link_libraries(${PROJECT_NAME} PRIVATE punisher_nv2a)
     # The window: SDL + a CAMetalLayer (no SDL renderer, no OpenGL).
-    target_sources(${PROJECT_NAME} PRIVATE src/host_window_mac.m src/host_controllers.c
+    target_sources(${PROJECT_NAME} PRIVATE src/host_window_mac.m src/host_controllers.c src/host_mouse.c
         src/nv2a_glue.c)
     set_source_files_properties(src/host_window_mac.m PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)
@@ -297,7 +297,7 @@ if(WIN32)
     # Plain main(), not SDL's WinMain shim: this is a console-style program
     # with its own pthread event loop, built with MinGW-w64 + Ninja.
     target_compile_definitions(${PROJECT_NAME} PRIVATE SDL_MAIN_HANDLED)
-    target_sources(${PROJECT_NAME} PRIVATE src/host_window_win.c src/host_controllers.c
+    target_sources(${PROJECT_NAME} PRIVATE src/host_window_win.c src/host_controllers.c src/host_mouse.c
         src/nv2a_glue.c src/win32_d3d8_stubs.c
         ${XBOXRECOMP_DIR}/src/input/keyboard_sdl.c)
     target_include_directories(${PROJECT_NAME} PRIVATE ${XBOXRECOMP_DIR}/src/input)

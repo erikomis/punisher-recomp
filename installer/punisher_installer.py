@@ -47,6 +47,9 @@ def load_config():
         "res": "1080p",
         "msaa": "4",
         "widescreen": False,
+        "mouse": True,
+        "mouse_sens": "1",
+        "mouse_invert": False,
     }
     if os.path.isfile(CONFIG_PATH):
         try:
@@ -212,6 +215,9 @@ def launch_game(cfg):
     env["PUNISHER_RES"] = cfg.get("res", "1080p")
     env["PUNISHER_MSAA"] = str(cfg.get("msaa", "4"))
     env["PUNISHER_WIDESCREEN"] = "1" if cfg.get("widescreen") else "0"
+    env["PUNISHER_MOUSE"] = "1" if cfg.get("mouse", True) else "0"
+    env["PUNISHER_MOUSE_SENS"] = str(cfg.get("mouse_sens", "1"))
+    env["PUNISHER_MOUSE_INVERT"] = "1" if cfg.get("mouse_invert") else "0"
     env["RECOMP_AC97_READY"] = "1"
     env["RECOMP_VBLANK"] = "paced"
     env["RECOMP_TITLE_KEVENTS"] = "1"
@@ -414,6 +420,26 @@ def run_gui():
         activebackground=CARD, activeforeground=FG, font=("Helvetica", 11)
     ).pack(side="left")
 
+    mrow = tk.Frame(c3, bg=CARD)
+    mrow.pack(fill="x", pady=(6, 0))
+    mouse_var = tk.BooleanVar(value=bool(cfg.get("mouse", True)))
+    tk.Checkbutton(
+        mrow, text="Mira com o mouse", variable=mouse_var,
+        bg=CARD, fg=FG, selectcolor="#26262E",
+        activebackground=CARD, activeforeground=FG, font=("Helvetica", 11)
+    ).pack(side="left")
+    tk.Label(mrow, text="Sensibilidade:", fg=MUTED, bg=CARD, font=("Helvetica", 11)).pack(side="left", padx=(18, 0))
+    sens_var = tk.StringVar(value=str(cfg.get("mouse_sens", "1")))
+    sens_menu = tk.OptionMenu(mrow, sens_var, "0.25", "0.5", "0.75", "1", "1.5", "2", "3", "4")
+    sens_menu.configure(bg="#26262E", fg=FG, highlightthickness=0, relief="flat")
+    sens_menu.pack(side="left", padx=(6, 18))
+    inv_var = tk.BooleanVar(value=bool(cfg.get("mouse_invert", False)))
+    tk.Checkbutton(
+        mrow, text="Inverter eixo Y", variable=inv_var,
+        bg=CARD, fg=FG, selectcolor="#26262E",
+        activebackground=CARD, activeforeground=FG, font=("Helvetica", 11)
+    ).pack(side="left")
+
     # Progress & log
     status_var = tk.StringVar(value="Pronto para instalar ou jogar.")
     tk.Label(body, textvariable=status_var, fg=MUTED, bg=BG, font=("Helvetica", 10)).pack(anchor="w")
@@ -439,6 +465,9 @@ def run_gui():
             "res": res_var.get(),
             "msaa": msaa_var.get(),
             "widescreen": wide_var.get(),
+            "mouse": mouse_var.get(),
+            "mouse_sens": sens_var.get(),
+            "mouse_invert": inv_var.get(),
         }
 
     # Action buttons

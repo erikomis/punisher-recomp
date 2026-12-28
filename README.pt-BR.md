@@ -104,7 +104,7 @@ Support/punisher-recomp` (`%APPDATA%\punisher-recomp` no Windows).
 
 | Na pasta de dados | O que é |
 |---|---|
-| `settings.ini` | As opções, um `chave=valor` por linha: `resolution` (`480p` … `4k`), `fullscreen` (0/1), `window_scale` (1–4), `vsync`, `msaa` (1/2/4/8), `smaa`, `aniso` (1–16), `widescreen` (experimental), `mute`. Uma variável de ambiente da tabela em "Como jogar" vale mais que o arquivo. |
+| `settings.ini` | As opções, um `chave=valor` por linha: `resolution` (`480p` … `4k`), `fullscreen` (0/1), `window_scale` (1–4), `vsync`, `msaa` (1/2/4/8), `smaa`, `aniso` (1–16), `widescreen` (0: 4:3, 1: 16:9), `mute`. Uma variável de ambiente da tabela em "Como jogar" vale mais que o arquivo. |
 | `hdd/` | O HD do Xbox: os saves ficam em `hdd/UDATA` (`PUNISHER_HDD_DIR`). |
 | `mods/` | Uma pasta por mod, com os arquivos na mesma estrutura do disco (`mods/<mod>/data/movies/intro.bik` substitui o `data/movies/intro.bik` do disco). Se dois mods trazem o mesmo arquivo, vence a pasta cujo nome vem por último em ordem alfabética. Uma pasta que começa com `_` fica desligada. |
 | `cache/` | O cache de shaders e a pasta disco-mais-mods que o jogo lê. |
@@ -234,7 +234,7 @@ No Android o jogo também sai da lista de apps recentes.
 | `PUNISHER_MSAA` | `4` | Amostras de MSAA: 1, 2, 4 ou 8. |
 | `PUNISHER_SMAA` | `0` | `1` liga o SMAA. |
 | `PUNISHER_LANG` | `pt-br` | `pt-br` joga com a tradução para português do Brasil (montada a partir do disco na primeira vez), `en` no inglês original. |
-| `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais (experimental). |
+| `PUNISHER_WIDESCREEN` | `0` | `1` alarga a imagem para 16:9, sem as barras pretas nas laterais: a câmera abre e mostra mais dos lados, e o HUD vai para as bordas; menus e legendas continuam no centro (`PUNISHER_WIDE_CAMERA=0` e `PUNISHER_WIDE_HUD=0` desligam essas duas coisas). |
 | `PUNISHER_MOUSE` | `1` | `0` desliga a mira com o mouse (Mac e Windows). |
 | `PUNISHER_MOUSE_SENS` | `1` | Sensibilidade do mouse, de 0.01 a 20: em 1, cada contagem gira a câmera 0,05°, ou 360° em uns 23 cm a 800 dpi. |
 | `PUNISHER_MOUSE_INVERT` | `0` | `1`: empurrar o mouse para a frente olha para baixo. |

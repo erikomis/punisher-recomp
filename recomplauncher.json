@@ -163,13 +163,12 @@
     },
     {
       "id": "widescreen",
-      "label": "Widescreen",
+      "label": "Aspect ratio",
       "group": "Picture",
-      "advanced": true,
-      "help": "Experimental: widens the 3D view to 16:9. Not tested through the whole game; menus and the HUD may look stretched.",
+      "help": "The screen's shape. 16:9 fills a modern screen: the camera opens up to show more at the sides and the HUD moves to the edges; menus and subtitles stay centred. 4:3 is the picture as the Xbox drew it, with black bars at the sides.",
       "choices": [
-        { "label": "Off (4:3)", "set": { "widescreen": "0" } },
-        { "label": "On (16:9)", "set": { "widescreen": "1" } }
+        { "label": "4:3 (original)", "set": { "widescreen": "0" } },
+        { "label": "16:9 (widescreen)", "set": { "widescreen": "1" } }
       ],
       "defaults": { "widescreen": "0" }
     },

@@ -104,7 +104,7 @@ Support/punisher-recomp` (`%APPDATA%\punisher-recomp` on Windows) by hand.
 
 | In the data folder | What it is |
 |---|---|
-| `settings.ini` | The options, one `key=value` a line: `resolution` (`480p` … `4k`), `fullscreen` (0/1), `window_scale` (1–4), `vsync`, `msaa` (1/2/4/8), `smaa`, `aniso` (1–16), `widescreen` (experimental), `mute`. An environment variable from the table under Playing wins over the file. |
+| `settings.ini` | The options, one `key=value` a line: `resolution` (`480p` … `4k`), `fullscreen` (0/1), `window_scale` (1–4), `vsync`, `msaa` (1/2/4/8), `smaa`, `aniso` (1–16), `widescreen` (0: 4:3, 1: 16:9), `mute`. An environment variable from the table under Playing wins over the file. |
 | `hdd/` | The Xbox hard disk: saves in `hdd/UDATA` (`PUNISHER_HDD_DIR`). |
 | `mods/` | One folder per mod, its files laid out like the disc's (`mods/<mod>/data/movies/intro.bik` replaces the disc's `data/movies/intro.bik`). When two mods have the same file, the folder whose name sorts last wins. A folder starting with `_` is turned off. |
 | `cache/` | The shader cache, and the disc-plus-mods folder the game reads. |
@@ -233,7 +233,7 @@ game also leaves the recents list.
 | `PUNISHER_MSAA` | `4` | MSAA sample count: 1, 2, 4 or 8. |
 | `PUNISHER_SMAA` | `0` | `1` turns SMAA on. |
 | `PUNISHER_LANG` | `pt-br` | `pt-br` plays the Brazilian Portuguese translation (built from the disc on first run), `en` the original English. |
-| `PUNISHER_WIDESCREEN` | `0` | `1` widens the picture to 16:9, with no black bars at the sides (experimental). |
+| `PUNISHER_WIDESCREEN` | `0` | `1` widens the picture to 16:9, with no black bars at the sides: the camera opens up to show more at the sides and the HUD moves to the edges; menus and subtitles stay centred (`PUNISHER_WIDE_CAMERA=0` and `PUNISHER_WIDE_HUD=0` turn those two off). |
 | `PUNISHER_MOUSE` | `1` | `0` turns mouse aiming off (Mac and Windows). |
 | `PUNISHER_MOUSE_SENS` | `1` | Mouse sensitivity, 0.01 to 20: at 1 a count turns the camera 0.05°, so 360° is about 23 cm at 800 dpi. |
 | `PUNISHER_MOUSE_INVERT` | `0` | `1`: moving the mouse forward looks down. |

@@ -37,6 +37,8 @@ int  punisher_quit_held(void);       /* Start+Back held 2 s */
 void punisher_mouse_init(SDL_Window *win);            /* host_mouse.c */
 void punisher_mouse_event(const SDL_Event *ev);
 void punisher_mouse_fullscreen_changed(int fullscreen);
+int  punisher_quit_test_poll(void);  /* host_quit.c: PUNISHER_QUIT_AFTER */
+void punisher_quit_now(int code, const char *why, void (*save_caches)(void));
 
 static SDL_Window   *s_win;
 static CAMetalLayer *s_layer;
@@ -203,9 +205,21 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        int test;
         if (punisher_quit_held()) {
-            quit = 1;
+            quit = 2;
             break;
+        }
+        /* The test hook quits the ways a player does: the window's close
+         * button, Cmd+Q, or the Start+Back hold. */
+        if ((test = punisher_quit_test_poll()) == 3) {
+            quit = 2;
+            break;
+        } else if (test == 1) {
+            NSWindow *w = NSApp.keyWindow ?: NSApp.windows.firstObject;
+            [w performClose:nil];
+        } else if (test == 2) {
+            [NSApp terminate:nil];
         }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
@@ -247,6 +261,9 @@ int punisher_host_window_main(int (*guest_main)(void))
         } while (SDL_PollEvent(&ev));
     }
     /* Closing the window ends the process: lifted code cannot be stopped
-     * mid-flight. atexit handlers still run. */
-    exit(done ? s_guest_rc : 0);
+     * mid-flight. host_quit.c lets a save being written finish first. */
+    punisher_quit_now(done ? s_guest_rc : 0,
+                      done ? "the game returned" : quit == 2
+                      ? "Start+Back held: quitting" : "the window was closed: quitting", NULL);
+    return 0;
 }

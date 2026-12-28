@@ -2281,27 +2281,92 @@ static int    g_pc_dirty;
 static atomic_int  g_pc_req;
 static atomic_uint g_pc_done;
 
+/* The file: a 16-byte header of ours -- "PPC1", the length of the driver's
+ * data, an FNV-1a hash of it -- then the data. A file cut short or damaged
+ * (a crash, a full disk, power lost before the data reached the disk) is
+ * refused here rather than handed to the driver, which is only required to
+ * check its own 32-byte header. A file from before the header is taken if
+ * that driver header is this device's. */
+#define PCACHE_MAGIC 0x31435050u          /* "PPC1" */
+static uint64_t pcache_hash(const void *p, size_t n)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = 1469598103934665603ull;
+    while (n--) { h ^= *b++; h *= 1099511628211ull; }
+    return h;
+}
+static int pcache_vk_header_ok(const unsigned char *d, size_t n)
+{
+    uint32_t hsize, hver, vendor, device;
+    if (n < 32) return 0;
+    memcpy(&hsize, d, 4); memcpy(&hver, d + 4, 4); memcpy(&vendor, d + 8, 4); memcpy(&device, d + 12, 4);
+    return hsize >= 32 && hsize <= n && hver == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           vendor == g_props.vendorID && device == g_props.deviceID &&
+           !memcmp(d + 16, g_props.pipelineCacheUUID, VK_UUID_SIZE);
+}
+static FILE *pcache_fopen(const char *path, const char *mode)
+{
+#if defined(_WIN32)
+    wchar_t wp[1300], wm[8];       /* the data folder is UTF-8 (host_window_win.c) */
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wp, 1300) &&
+        MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 8))
+        return _wfopen(wp, wm);
+#endif
+    return fopen(path, mode);
+}
+/* tmp over path, replacing it. rename() on Windows refuses a target that
+ * exists, so every save after the first failed there: the file kept the
+ * first session's pipelines and a whole new .tmp was written every minute. */
+static int pcache_replace(const char *tmp, const char *path)
+{
+#if defined(_WIN32)
+    wchar_t wt[1300], wp[1300];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp, -1, wt, 1300) &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wp, 1300))
+        return MoveFileExW(wt, wp, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+    remove(path);
+#endif
+    return rename(tmp, path);
+}
+
 static void pcache_load(const char *dir)
 {
     FILE *f;
     snprintf(g_pc_path, sizeof g_pc_path, "%s/pipelines-%04X-%04X-%08X.bin", dir,
              (unsigned)g_props.vendorID, (unsigned)g_props.deviceID, (unsigned)g_props.driverVersion);
-    f = fopen(g_pc_path, "rb");
+    f = pcache_fopen(g_pc_path, "rb");
     if (f) {
         long n;
-        void *data;
+        unsigned char *data;
         fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
-        data = n > 0 ? malloc((size_t)n) : NULL;
+        data = n > 0 && n < (256L << 20) ? (unsigned char *)malloc((size_t)n) : NULL;
         if (data && fread(data, 1, (size_t)n, f) == (size_t)n) {
-            VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-            VkPipelineCache old;
-            ci.initialDataSize = (size_t)n; ci.pInitialData = data;
-            /* The driver checks the header and ignores what is not its own. */
-            if (vkCreatePipelineCache(g_dev, &ci, NULL, &old) == VK_SUCCESS) {
-                vkMergePipelineCaches(g_dev, g_pcache, 1, &old);
-                vkDestroyPipelineCache(g_dev, old, NULL);
-                g_pc_saved = (size_t)n;
-                LOG("pipeline cache: %ld KB from earlier runs\n", n / 1024);
+            const unsigned char *body = NULL;
+            size_t len = 0;
+            uint32_t magic = 0, blen = 0;
+            uint64_t hash = 0;
+            if (n >= 16) { memcpy(&magic, data, 4); memcpy(&blen, data + 4, 4); memcpy(&hash, data + 8, 8); }
+            if (magic == PCACHE_MAGIC) {
+                if ((size_t)blen == (size_t)n - 16 && pcache_hash(data + 16, blen) == hash &&
+                    pcache_vk_header_ok(data + 16, blen)) {
+                    body = data + 16; len = blen;
+                }
+            } else if (pcache_vk_header_ok(data, (size_t)n)) {
+                body = data; len = (size_t)n;       /* from before the header */
+            }
+            if (!body) {
+                LOG("pipeline cache %s: damaged or another driver's, not used (it is rebuilt)\n",
+                    g_pc_path);
+            } else {
+                VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+                VkPipelineCache old;
+                ci.initialDataSize = len; ci.pInitialData = body;
+                if (vkCreatePipelineCache(g_dev, &ci, NULL, &old) == VK_SUCCESS) {
+                    vkMergePipelineCaches(g_dev, g_pcache, 1, &old);
+                    vkDestroyPipelineCache(g_dev, old, NULL);
+                    g_pc_saved = len;
+                    LOG("pipeline cache: %ld KB from earlier runs\n", (long)(len / 1024));
+                }
             }
         }
         free(data);
@@ -2313,23 +2378,28 @@ static void pcache_load(const char *dir)
 static void pcache_save(void)
 {
     size_t n = 0;
-    void *data;
+    unsigned char *data;
     FILE *f;
     char tmp[1300];
     g_pc_dirty = 0;
     g_pc_saved_at = now_ms();
     if (!g_pc_path[0] || vkGetPipelineCacheData(g_dev, g_pcache, &n, NULL) != VK_SUCCESS || !n
-        || n == g_pc_saved)
+        || n == g_pc_saved || n > 0xFFFFFFF0u)
         return;
-    data = malloc(n);
+    data = (unsigned char *)malloc(n + 16);
     if (!data) return;
-    if (vkGetPipelineCacheData(g_dev, g_pcache, &n, data) == VK_SUCCESS) {
+    if (vkGetPipelineCacheData(g_dev, g_pcache, &n, data + 16) == VK_SUCCESS) {
+        uint32_t magic = PCACHE_MAGIC, blen = (uint32_t)n;
+        uint64_t hash = pcache_hash(data + 16, n);
+        memcpy(data, &magic, 4); memcpy(data + 4, &blen, 4); memcpy(data + 8, &hash, 8);
         snprintf(tmp, sizeof tmp, "%s.tmp", g_pc_path);
-        f = fopen(tmp, "wb");
+        f = pcache_fopen(tmp, "wb");
         if (f) {
-            int ok = fwrite(data, 1, n, f) == n;
-            fclose(f);
-            if (ok && rename(tmp, g_pc_path) == 0) g_pc_saved = n;
+            int ok = fwrite(data, 1, n + 16, f) == n + 16;
+            ok = !fflush(f) && ok;
+            ok = !fclose(f) && ok;
+            if (ok && pcache_replace(tmp, g_pc_path) == 0) g_pc_saved = n;
+            else remove(tmp);
         }
     }
     free(data);

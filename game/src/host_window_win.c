@@ -27,6 +27,7 @@
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#include <SDL_syswm.h>    /* the HWND, for the quit test hook */
 #include "keyboard_sdl.h"   /* SDL key/mouse events into the toolkit key table */
 #include <pthread.h>
 #include <stdint.h>
@@ -46,6 +47,9 @@ int  punisher_quit_held(void);       /* Start+Back held 2 s */
 void punisher_mouse_init(SDL_Window *win);            /* host_mouse.c */
 void punisher_mouse_event(const SDL_Event *ev);
 void punisher_mouse_fullscreen_changed(int fullscreen);
+int  punisher_quit_test_poll(void);  /* host_quit.c: PUNISHER_QUIT_AFTER */
+void punisher_quit_now(int code, const char *why, void (*save_caches)(void));
+void punisher_instance_check(void);
 
 static SDL_Window  *s_win;
 static volatile int s_visible = 1;
@@ -77,6 +81,10 @@ static void save_caches(Uint32 wait_ms)
     Uint32 t0 = SDL_GetTicks();
     while (!nv_vk_cache_saved(t) && SDL_GetTicks() - t0 < wait_ms)
         SDL_Delay(5);
+}
+static void save_caches_on_quit(void)
+{
+    save_caches(1000);
 }
 
 /* Anti-aliasing and picture preferences, from the environment:
@@ -290,6 +298,10 @@ int punisher_host_window_main(int (*guest_main)(void))
     if (getenv("RECOMP_HEADLESS") && *getenv("RECOMP_HEADLESS") != '0')
         return guest_main();
 
+    /* Another copy still running: a game is shown and this one leaves; one
+     * stuck while closing (an older version's exit) is ended (host_quit.c). */
+    punisher_instance_check();
+
     e = getenv("PUNISHER_WINDOW_SCALE");
     if (e && atoi(e) >= 1 && atoi(e) <= 8)
         scale = atoi(e);
@@ -335,9 +347,21 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        int test;
         if (punisher_quit_held()) {
-            quit = 1;
+            quit = 2;
             break;
+        }
+        /* The test hook quits the ways a player does: WM_CLOSE (the close
+         * button, Alt+F4) or the Start+Back hold. */
+        if ((test = punisher_quit_test_poll()) == 3) {
+            quit = 2;
+            break;
+        } else if (test) {
+            SDL_SysWMinfo wm;
+            SDL_VERSION(&wm.version);
+            if (SDL_GetWindowWMInfo(s_win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS)
+                PostMessageW(wm.info.win.window, WM_CLOSE, 0, 0);
         }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
@@ -378,8 +402,11 @@ int punisher_host_window_main(int (*guest_main)(void))
         } while (SDL_PollEvent(&ev));
     }
     /* Closing the window ends the process: lifted code cannot be stopped
-     * mid-flight. atexit handlers still run. */
-    if (quit)
-        save_caches(1000);
-    exit(done ? s_guest_rc : 0);
+     * mid-flight. Not exit(): ExitProcess can hang in a DLL's detach code
+     * and leave the process behind (host_quit.c). */
+    punisher_quit_now(done ? s_guest_rc : 0,
+                      done ? "the game returned" : quit == 2
+                      ? "Start+Back held: quitting" : "the window was closed: quitting",
+                      quit ? save_caches_on_quit : NULL);
+    return 0;
 }

@@ -36,6 +36,15 @@ import org.libsdl.app.SDLActivity;
 public class PunisherActivity extends SDLActivity {
     private TouchControls touch;
 
+    /* Whether an activity already started the game in this process. The game
+     * runs once a process (its memory, its threads and the emulated kernel
+     * are set up for good), and quitting ends the process; but if a new
+     * activity arrives while an old process is still alive -- started again
+     * while the last one was still closing, or a process the system kept --
+     * SDL would run the game a second time inside it: a black screen. Such a
+     * start is passed on to a fresh process instead. */
+    private static boolean sGameStarted;
+
     @Override
     protected String[] getLibraries() {
         return new String[] { "c++_shared", "SDL2", "main" };
@@ -43,6 +52,19 @@ public class PunisherActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        if (sGameStarted) {
+            super.onCreate(state);
+            Log.w("Punisher", "the game already ran in this process: starting a fresh one");
+            Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(i);
+            }
+            finish();
+            Runtime.getRuntime().exit(0);
+            return;
+        }
+        sGameStarted = true;
         super.onCreate(state);
         // A game played with a pad: the screen must not dim under it.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

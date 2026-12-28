@@ -66,6 +66,7 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 if(ANDROID)
     add_library(${PROJECT_NAME} SHARED
         src/main.c
+        src/host_quit.c
         src/recomp_manual.c
         ${RECOMP_GEN_SOURCES}
     )
@@ -73,6 +74,7 @@ if(ANDROID)
 else()
     add_executable(${PROJECT_NAME}
         src/main.c
+        src/host_quit.c
         src/recomp_manual.c
         ${RECOMP_GEN_SOURCES}
     )

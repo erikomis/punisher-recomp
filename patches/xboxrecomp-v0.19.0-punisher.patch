@@ -1,5 +1,5 @@
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index e54497f..c0e910f 100644
+index e54497f..a0934ef 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -257,8 +257,12 @@ extern void xbox_IrqNoteUngated(int line);
@@ -15,6 +15,17 @@ index e54497f..c0e910f 100644
  
  /* Call the connected service routine while the line is up, from the frame
   * thread, the way the OHCI model delivers USB interrupts (ohci_call_isr):
+@@ -1324,6 +1328,10 @@ static void *mcpx_apu_frame_thread(void *arg)
+         fprintf(stderr, "[APU] frame thread: user-interactive QoS refused;"
+                         " pace waits may run late\n");
+ #endif
++    /* The [IRQ] wait log names the one-CPU gate's holder by thread id; this
++     * thread runs DirectSound's interrupt routine, so say which one it is. */
++    fprintf(stderr, "[APU] frame thread is tid %lu\n",
++            (unsigned long)GetCurrentThreadId());
+     ApuFrameGap gap = { 0 };
+     qemu_mutex_lock(&d->lock);
+ 
 diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
 index bd36f2a..e5af96a 100644
 --- a/src/apu/apu_dsp.c
@@ -234,10 +245,24 @@ index 84634eb..4f96656 100644
  
  if(MSVC)
 diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
-index 1259d2e..6dd0de8 100644
+index 1259d2e..7dbc4bb 100644
 --- a/src/kernel/kernel.h
 +++ b/src/kernel/kernel.h
-@@ -858,6 +858,11 @@ NTSTATUS __stdcall xbox_NtCreateMutant(PHANDLE MutantHandle, PXBOX_OBJECT_ATTRIB
+@@ -736,6 +736,13 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
+ 
+ NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock);
+ 
++/* How long ago (ms) the title's last call that changes the disk ended --
++ * a write, a create or overwrite, a size or delete or rename, a flush --
++ * and, in *running when not NULL, how many such calls are under way now.
++ * UINT32_MAX when nothing has been written yet. A host ending the process
++ * waits for a quiet moment with it, so a save is not cut off half-written. */
++uint32_t xbox_FileWriteIdle(uint32_t *running);
++
+ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
+     PXBOX_FILE_NETWORK_OPEN_INFORMATION FileInformation);
+@@ -858,6 +865,11 @@ NTSTATUS __stdcall xbox_NtCreateMutant(PHANDLE MutantHandle, PXBOX_OBJECT_ATTRIB
  NTSTATUS __stdcall xbox_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount);
  
  LONG     __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait);
@@ -413,10 +438,246 @@ index 2c61727..f1881f4 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index 398ae5e..8fce36a 100644
+index 398ae5e..920e8b9 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
-@@ -1097,6 +1097,16 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
+@@ -141,6 +141,34 @@ uint32_t xbox_LastFileError(void)
+     return g_xbox_last_file_error;
+ }
+ 
++/* The calls that change something on the host disk are defined below under
++ * a _host name, and the public ones (after both backends) wrap them to keep
++ * xbox_FileWriteIdle up to date: a host that is about to end the process
++ * waits until the title's writes have gone quiet, so a save or a cache file
++ * being written is not cut off half-way. */
++#define xbox_NtCreateFile          xbox_NtCreateFile_host
++#define xbox_NtWriteFile           xbox_NtWriteFile_host
++#define xbox_NtDeleteFile          xbox_NtDeleteFile_host
++#define xbox_NtSetInformationFile  xbox_NtSetInformationFile_host
++#define xbox_RenameFileByHandle    xbox_RenameFileByHandle_host
++#define xbox_NtFlushBuffersFile    xbox_NtFlushBuffersFile_host
++NTSTATUS __stdcall xbox_NtCreateFile(
++    PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
++    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
++    PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
++    ULONG CreateDisposition, ULONG CreateOptions);
++NTSTATUS __stdcall xbox_NtWriteFile(
++    HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
++    PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
++    PLARGE_INTEGER ByteOffset);
++NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes);
++NTSTATUS __stdcall xbox_NtSetInformationFile(
++    HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
++    PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass);
++NTSTATUS __stdcall xbox_RenameFileByHandle(
++    HANDLE FileHandle, PXBOX_OBJECT_ATTRIBUTES NewName, BOOLEAN ReplaceIfExists);
++NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock);
++
+ #if defined(_WIN32)
+ /* ====================  Win32 backend  =================================== */
+ /* ======================================================================== */
+@@ -178,6 +206,20 @@ static DWORD xbox_access_to_win32(ACCESS_MASK Access)
+     return result;
+ }
+ 
++/* NTFS attributes as FATX could have them. NTFS adds bits a console never
++ * returned -- archive on every file written, not-content-indexed, sparse
++ * (the partition images), reparse point and recall-on-access (a folder
++ * OneDrive manages) -- and a title or XAPI comparing an attribute word with
++ * FILE_ATTRIBUTE_DIRECTORY or _NORMAL saw something it never could on the
++ * console. Kept: read-only, hidden, system, directory, as the POSIX backend
++ * keeps read-only and directory; NORMAL when none is left. */
++static ULONG win_attrs_to_xbox(DWORD a)
++{
++    ULONG x = a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
++                   FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY);
++    return x ? x : XBOX_FILE_ATTRIBUTE_NORMAL;
++}
++
+ /* Convert Xbox share access to Win32 */
+ static DWORD xbox_share_to_win32(ULONG Share)
+ {
+@@ -404,13 +446,16 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+             cache_vol_mark(h);
+     } else {
+         DWORD access = xbox_access_to_win32(DesiredAccess);
+-        /* Read-only opens go through the host cache even when the title asks
+-         * for no buffering: reads are synchronous here, and a title that holds
++        /* No FILE_FLAG_NO_BUFFERING, even when the title asks for no
++         * buffering. Reads: they are synchronous here, and a title that holds
+          * a lock across an async stream read otherwise waits out every disk
+-         * stall; read-ahead hides most of them. Writers keep no buffering. */
+-        if ((CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
+-            && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)))
+-            flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
++         * stall; read-ahead hides most of them. Writes: NTFS then wants the
++         * buffer, offset and length aligned to the *host* disk's sector,
++         * which is 4 KB on a 4Kn drive (and some NVMe and ReFS volumes),
++         * where a title aligns to the console's 512 bytes: every such write
++         * failed there. A title writes its utility-drive cache that way on
++         * the first run and reads it back on the next, so those runs found
++         * the cache broken. The POSIX backend never had the flag. */
+         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
+             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
+         WIN32_FILE_ATTRIBUTE_DATA fad;
+@@ -463,10 +508,33 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+             case ERROR_FILE_NOT_FOUND: st = STATUS_OBJECT_NAME_NOT_FOUND; break;
+             case ERROR_PATH_NOT_FOUND: st = STATUS_OBJECT_PATH_NOT_FOUND; break;
+             case ERROR_ACCESS_DENIED:  st = STATUS_ACCESS_DENIED; break;
++            /* CREATE_NEW on a file that exists fails with ERROR_FILE_EXISTS,
++             * not ERROR_ALREADY_EXISTS: it read STATUS_UNSUCCESSFUL, where
++             * the POSIX backend (EEXIST) and the console say
++             * STATUS_OBJECT_NAME_COLLISION -- so a FILE_CREATE that only
++             * finds something on a second run took a title's error path on
++             * Windows alone. */
++            case ERROR_FILE_EXISTS:
+             case ERROR_ALREADY_EXISTS: st = STATUS_OBJECT_NAME_COLLISION; break;
+             case ERROR_TOO_MANY_OPEN_FILES: st = STATUS_TOO_MANY_OPENED_FILES; break;
++            /* Held open by another process with a share mode that refuses
++             * this open (a copy of the game that did not end, say). */
++            case ERROR_SHARING_VIOLATION:
++            case ERROR_LOCK_VIOLATION: st = (NTSTATUS)0xC0000043L; break; /* STATUS_SHARING_VIOLATION */
++            case ERROR_INVALID_NAME:
++            case ERROR_BAD_PATHNAME:   st = STATUS_OBJECT_NAME_INVALID; break;
++            case ERROR_DISK_FULL:
++            case ERROR_HANDLE_DISK_FULL: st = (NTSTATUS)0xC000007FL; break; /* STATUS_DISK_FULL */
+             default:                   st = STATUS_UNSUCCESSFUL; break;
+         }
++        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
++            static volatile LONG said;
++            if (InterlockedExchange(&said, 1) == 0) {
++                fprintf(stderr, "  [FILE] %S is held open by another program "
++                        "(another copy of the game still running?)\n", win_path);
++                fflush(stderr);
++            }
++        }
+         if (IoStatusBlock) {
+             IoStatusBlock->Status = st;
+             IoStatusBlock->Information = 0;
+@@ -483,6 +551,22 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+     return STATUS_SUCCESS;
+ }
+ 
++/* A read or write the host refused, in the run's log: XBOX_TRACE is compiled
++ * out of a release build, and a title that cannot write its save or its
++ * cache only shows it much later. The first few, with the file's name. */
++static void win_io_failed(const char *what, HANDLE h, ULONG len, DWORD err)
++{
++    static volatile LONG n;
++    WCHAR p[MAX_PATH];
++    if (InterlockedIncrement(&n) > 16)
++        return;
++    if (!GetFinalPathNameByHandleW(h, p, MAX_PATH, 0))
++        wcscpy_s(p, MAX_PATH, L"?");
++    fprintf(stderr, "  [FILE] %s of %lu bytes failed (win32 err=%lu): %S\n",
++            what, (unsigned long)len, (unsigned long)err, p);
++    fflush(stderr);
++}
++
+ NTSTATUS __stdcall xbox_NtReadFile(
+     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
+@@ -517,8 +601,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
+         return STATUS_SUCCESS;
+     }
+ 
+-    XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) failed err=%u",
+-               FileHandle, Length, GetLastError());
++    win_io_failed("read", FileHandle, Length, GetLastError());
+     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+     IoStatusBlock->Information = 0;
+     return STATUS_UNSUCCESSFUL;
+@@ -554,8 +637,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+         return STATUS_SUCCESS;
+     }
+ 
+-    XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p, len=%u) failed err=%u",
+-               FileHandle, Length, GetLastError());
++    win_io_failed("write", FileHandle, Length, GetLastError());
+     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+     IoStatusBlock->Information = 0;
+     return STATUS_UNSUCCESSFUL;
+@@ -613,7 +695,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
+             info->LastWriteTime.LowPart   = fi.ftLastWriteTime.dwLowDateTime;
+             info->LastWriteTime.HighPart  = fi.ftLastWriteTime.dwHighDateTime;
+             info->ChangeTime = info->LastWriteTime;
+-            info->FileAttributes = fi.dwFileAttributes;
++            info->FileAttributes = win_attrs_to_xbox(fi.dwFileAttributes);
+             IoStatusBlock->Status = STATUS_SUCCESS;
+             IoStatusBlock->Information = sizeof(XBOX_FILE_BASIC_INFORMATION);
+             return STATUS_SUCCESS;
+@@ -658,7 +740,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
+             info->ChangeTime = info->LastWriteTime;
+             info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+             info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
+-            info->FileAttributes = fi.dwFileAttributes;
++            info->FileAttributes = win_attrs_to_xbox(fi.dwFileAttributes);
+             IoStatusBlock->Status = STATUS_SUCCESS;
+             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
+             return STATUS_SUCCESS;
+@@ -776,7 +858,15 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
+             at.dwHighDateTime = info->LastAccessTime.HighPart;
+             wt.dwLowDateTime = info->LastWriteTime.LowPart;
+             wt.dwHighDateTime = info->LastWriteTime.HighPart;
+-            SetFileTime(FileHandle, &ct, &at, &wt);
++            /* NT: a time of 0 leaves that time as it is (and -1 too). Handed
++             * to SetFileTime as is, 0 set it to 1601-01-01, so a save the
++             * title touched this way came back dated 1601. */
++#define TIME_KEPT(li) ((li).QuadPart == 0 || (li).QuadPart == -1)
++            SetFileTime(FileHandle,
++                        TIME_KEPT(info->CreationTime) ? NULL : &ct,
++                        TIME_KEPT(info->LastAccessTime) ? NULL : &at,
++                        TIME_KEPT(info->LastWriteTime) ? NULL : &wt);
++#undef TIME_KEPT
+             IoStatusBlock->Status = STATUS_SUCCESS;
+             return STATUS_SUCCESS;
+         }
+@@ -868,7 +958,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
+     FileInformation->ChangeTime = FileInformation->LastWriteTime;
+     FileInformation->EndOfFile.QuadPart = ((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+     FileInformation->AllocationSize.QuadPart = (FileInformation->EndOfFile.QuadPart + 4095) & ~4095LL;
+-    FileInformation->FileAttributes = fad.dwFileAttributes;
++    FileInformation->FileAttributes = win_attrs_to_xbox(fad.dwFileAttributes);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -965,14 +1055,20 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+             return STATUS_UNSUCCESSFUL;
+         }
+         WCHAR* clean_path = dir_path;
+-        if (wcsncmp(clean_path, L"\\\\?\\", 4) == 0)
++        if (wcsncmp(clean_path, L"\\\\?\\UNC\\", 8) == 0) {
++            clean_path += 6;                /* \\?\UNC\srv\share -> \\srv\share */
++            clean_path[0] = L'\\';
++        } else if (wcsncmp(clean_path, L"\\\\?\\", 4) == 0)
+             clean_path += 4;
+-        if (FileName && FileName->Buffer) {
++        /* An empty mask is every name, as in the POSIX backend: FindFirstFileW
++         * on "dir\" finds nothing, so the title saw an empty directory. */
++        if (FileName && FileName->Buffer && FileName->Length > 0) {
+             WCHAR pattern_wide[MAX_PATH];
+-            MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
+-                                pattern_wide, MAX_PATH);
+-            pattern_wide[FileName->Length] = L'\0';
+-            swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path, pattern_wide);
++            int wn = MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
++                                         pattern_wide, MAX_PATH - 1);
++            pattern_wide[wn > 0 ? wn : 0] = L'\0';
++            swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path,
++                       wn > 0 ? pattern_wide : L"*");
+         } else {
+             swprintf_s(search_path, MAX_PATH, L"%s\\*", clean_path);
+         }
+@@ -1023,7 +1119,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+     entry->ChangeTime = entry->LastWriteTime;
+     entry->EndOfFile.QuadPart = ((LONGLONG)ctx->find_data.nFileSizeHigh << 32) | ctx->find_data.nFileSizeLow;
+     entry->AllocationSize.QuadPart = (entry->EndOfFile.QuadPart + 4095) & ~4095LL;
+-    entry->FileAttributes = ctx->find_data.dwFileAttributes;
++    entry->FileAttributes = win_attrs_to_xbox(ctx->find_data.dwFileAttributes);
+     entry->FileNameLength = name_len;
+     {
+         ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
+@@ -1097,6 +1193,16 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
  
  /* ======================================================================== */
  #else /* !_WIN32 */
@@ -433,8 +694,123 @@ index 398ae5e..8fce36a 100644
  /* ====================  POSIX backend  =================================== */
  /* ======================================================================== */
  
+@@ -1935,6 +2041,114 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+ /* ====================  Platform-independent  ============================ */
+ /* ======================================================================== */
+ 
++/* Write activity, for xbox_FileWriteIdle (kernel.h): how many calls that
++ * change the disk are running now, and when the last one ended. */
++#undef xbox_NtCreateFile
++#undef xbox_NtWriteFile
++#undef xbox_NtDeleteFile
++#undef xbox_NtSetInformationFile
++#undef xbox_RenameFileByHandle
++#undef xbox_NtFlushBuffersFile
++
++static volatile LONG     s_wr_running;
++static volatile uint64_t s_wr_last_ms;   /* 0: nothing written yet */
++
++static void wr_begin(void)
++{
++    __atomic_add_fetch(&s_wr_running, 1, __ATOMIC_SEQ_CST);
++}
++
++static void wr_end(void)
++{
++    uint64_t now = (uint64_t)GetTickCount64();
++    __atomic_store_n(&s_wr_last_ms, now ? now : 1, __ATOMIC_SEQ_CST);
++    __atomic_sub_fetch(&s_wr_running, 1, __ATOMIC_SEQ_CST);
++}
++
++uint32_t xbox_FileWriteIdle(uint32_t *running)
++{
++    uint64_t last = __atomic_load_n(&s_wr_last_ms, __ATOMIC_SEQ_CST);
++    uint64_t now = (uint64_t)GetTickCount64();
++    if (running)
++        *running = (uint32_t)__atomic_load_n(&s_wr_running, __ATOMIC_SEQ_CST);
++    if (!last)
++        return UINT32_MAX;
++    return now - last > 0xFFFFFFFEull ? 0xFFFFFFFEu : (uint32_t)(now - last);
++}
++
++NTSTATUS __stdcall xbox_NtCreateFile(
++    PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
++    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
++    PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
++    ULONG CreateDisposition, ULONG CreateOptions)
++{
++    /* Only an open that can create or empty something counts: the title
++     * reads its disc through here thousands of times. */
++    int writes = CreateDisposition != XBOX_FILE_OPEN;
++    NTSTATUS st;
++    if (writes) wr_begin();
++    st = xbox_NtCreateFile_host(FileHandle, DesiredAccess, ObjectAttributes,
++                                IoStatusBlock, AllocationSize, FileAttributes,
++                                ShareAccess, CreateDisposition, CreateOptions);
++    if (writes) wr_end();
++    return st;
++}
++
++NTSTATUS __stdcall xbox_NtWriteFile(
++    HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
++    PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
++    PLARGE_INTEGER ByteOffset)
++{
++    NTSTATUS st;
++    wr_begin();
++    st = xbox_NtWriteFile_host(FileHandle, Event, ApcRoutine, ApcContext,
++                               IoStatusBlock, Buffer, Length, ByteOffset);
++    wr_end();
++    return st;
++}
++
++NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
++{
++    NTSTATUS st;
++    wr_begin();
++    st = xbox_NtDeleteFile_host(ObjectAttributes);
++    wr_end();
++    return st;
++}
++
++NTSTATUS __stdcall xbox_NtSetInformationFile(
++    HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
++    PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
++{
++    /* A position change writes nothing. */
++    int writes = FileInformationClass != XboxFilePositionInformation;
++    NTSTATUS st;
++    if (writes) wr_begin();
++    st = xbox_NtSetInformationFile_host(FileHandle, IoStatusBlock, FileInformation,
++                                        Length, FileInformationClass);
++    if (writes) wr_end();
++    return st;
++}
++
++NTSTATUS __stdcall xbox_RenameFileByHandle(
++    HANDLE FileHandle, PXBOX_OBJECT_ATTRIBUTES NewName, BOOLEAN ReplaceIfExists)
++{
++    NTSTATUS st;
++    wr_begin();
++    st = xbox_RenameFileByHandle_host(FileHandle, NewName, ReplaceIfExists);
++    wr_end();
++    return st;
++}
++
++NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
++{
++    NTSTATUS st;
++    wr_begin();
++    st = xbox_NtFlushBuffersFile_host(FileHandle, IoStatusBlock);
++    wr_end();
++    return st;
++}
++
+ NTSTATUS __stdcall xbox_NtOpenFile(
+     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
-index 38aeeaf..1d4c990 100644
+index 38aeeaf..4a7386c 100644
 --- a/src/kernel/kernel_hal.c
 +++ b/src/kernel/kernel_hal.c
 @@ -52,7 +52,11 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
@@ -479,6 +855,117 @@ index 38aeeaf..1d4c990 100644
  
  typedef struct {
      uint32_t eax, ecx, edx, ebx, esi, edi, ebp, esp, seh_ebp, eflags;
+@@ -709,12 +721,51 @@ static void irq_wait_check(uint64_t now)
+             names, (double)(now - oldest) / 1e6, tid,
+             (long)s_irq_points_refused);
+     for (i = 0; i < IRQL_HOLDERS; i++)
+-        if ((unsigned long)s_holders[i].tid == tid && tid)
++        if ((unsigned long)s_holders[i].tid == tid && tid) {
+             fprintf(stderr, ", raised from host %p, guest ret %08X",
+                     s_holders[i].ra, s_holders[i].guest_ra);
++#if defined(_WIN32)
++            /* An absolute address means nothing once the process is gone
++             * (ASLR); the offset in the image resolves against its map. */
++            fprintf(stderr, " (exe+0x%llX)", (unsigned long long)
++                    ((uintptr_t)s_holders[i].ra
++                     - (uintptr_t)GetModuleHandleW(NULL)));
++#endif
++        }
+     fprintf(stderr, "%s\n", s_irq_force ? "; RECOMP_IRQ_SAFE_FORCE delivers it"
+                                         : "; a guest loop here makes no "
+                                           "kernel call");
++#if defined(_WIN32)
++    /* Once, two seconds in: where the holder is now. The raise names where
++     * it took the gate; this names the loop it is stuck in, which is what a
++     * fix needs. Suspended only for the read, and nothing is allocated or
++     * locked meanwhile. */
++    {
++        static volatile LONG pc_said;
++        if (tid && now - oldest >= 2000000000ull
++                && !InterlockedExchange(&pc_said, 1)) {
++            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
++                                   | THREAD_QUERY_INFORMATION, FALSE,
++                                   (DWORD)tid);
++            CONTEXT ctx;
++            int got = 0;
++
++            memset(&ctx, 0, sizeof ctx);
++            ctx.ContextFlags = CONTEXT_CONTROL;
++            if (th && SuspendThread(th) != (DWORD)-1) {
++                got = GetThreadContext(th, &ctx) ? 1 : 0;
++                ResumeThread(th);
++            }
++            if (th)
++                CloseHandle(th);
++            if (got)
++                fprintf(stderr, "  [IRQ] gate holder tid %lu is at host"
++                        " exe+0x%llX now\n", tid, (unsigned long long)
++                        ((uintptr_t)ctx.Rip
++                         - (uintptr_t)GetModuleHandleW(NULL)));
++        }
++    }
++#endif
+     fflush(stderr);
+ }
+ 
+@@ -1186,6 +1237,22 @@ NTSTATUS __stdcall xbox_KeRestoreFloatingPointState(PVOID FloatingPointState)
+  * recompilation, we log the error and terminate the process.
+  * ============================================================================ */
+ 
++/* How the kernel ends the process for the title: a bug check, the dashboard.
++ * On Windows ExitProcess first kills every other thread wherever it is --
++ * the renderer inside the graphics driver, the audio thread inside XAudio2 --
++ * and then runs each DLL's detach code, which can wait forever on a lock one
++ * of them held: the process then stays, windowless and invisible, keeping the
++ * save files open, and the next start finds them taken. TerminateProcess
++ * skips the detach code. What has to be said is said before this. */
++static void hal_end_process(UINT code)
++{
++    fflush(NULL);
++#if defined(_WIN32)
++    TerminateProcess(GetCurrentProcess(), code);
++#endif
++    ExitProcess(code);
++}
++
+ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
+ {
+     xbox_log(XBOX_LOG_ERROR, XBOX_LOG_HAL,
+@@ -1199,7 +1266,7 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
+     /* ExitProcess skips atexit. Guest code calls this, never from inside
+      * the report's lock, so the summary's list write may take it. */
+     xbox_missing_summary("bugcheck");
+-    ExitProcess(BugCheckCode);
++    hal_end_process(BugCheckCode);
+ }
+ 
+ VOID __stdcall xbox_KeBugCheckEx(
+@@ -1221,7 +1288,7 @@ VOID __stdcall xbox_KeBugCheckEx(
+     /* ExitProcess skips atexit. Guest code calls this, never from inside
+      * the report's lock, so the summary's list write may take it. */
+     xbox_missing_summary("bugcheck");
+-    ExitProcess(BugCheckCode);
++    hal_end_process(BugCheckCode);
+ }
+ 
+ /* ============================================================================
+@@ -1269,14 +1336,14 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
+     /* stderr too: the kernel log file is rewritten on every run, so a title
+      * that ends itself otherwise leaves no trace in the run's own log. */
+     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+-    ExitProcess(0);
++    hal_end_process(0);
+ }
+ 
+ VOID __stdcall xbox_HalInitiateShutdown(void)
+ {
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
+     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+-    ExitProcess(0);
++    hal_end_process(0);
+ }
+ 
+ BOOLEAN __stdcall xbox_HalIsResetOrShutdownPending(void)
 diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
 index b23dcb9..d5b8863 100644
 --- a/src/kernel/kernel_path.c
@@ -1168,7 +1655,7 @@ index 0b2d723..abaa053 100644
  /* A run that recurses produces trace lines without limit, and the useful
   * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..7a6ec2c 100644
+index 36739a1..d995490 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -274,6 +274,24 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
@@ -1196,7 +1683,393 @@ index 36739a1..7a6ec2c 100644
  /* Map a view of `mapping` at a fixed host address. On Windows, inside the
   * reserved window, the view replaces the placeholder there. Elsewhere this is
   * the MapViewOfFileEx call it always was. */
-@@ -1924,7 +1942,35 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -574,88 +592,176 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+  * register itself reads 0. The bit has to be clear at the moment of the read,
+  * which means the write must never deposit it.
+  *
+- * So the page is PAGE_READONLY: reads run at full speed and see plain memory,
+- * writes fault. The fault handler makes the page writable, single-steps the
+- * faulting instruction, then masks RR out of the three control bytes and
+- * re-protects. No instruction decoding, which matters because the write forms
+- * a compiler emits here are not worth enumerating -- and being wrong about
+- * one would corrupt a register rather than fail visibly.
++ * The page used to be read-only, with the faulting write single-stepped
++ * (Windows) or emulated onto the page (POSIX) while the handler held the
++ * page open. Open meant open for every thread. A plain store from another
++ * thread that landed after the handler's sweep and before the page closed
++ * again never faulted, so its RR bit stayed; that thread then read the bit
++ * back once and spun on it forever, with no kernel call. DirectSound's SSL
++ * interrupt routine (sub_0029B75F in The Punisher) resets both channels from
++ * the APU frame thread while the title's own thread is in DirectSound too,
++ * and about one boot in N froze black on Windows that way. The routine held
++ * the one-CPU gate, so no vblank, DPC or raise ever got past it again.
++ *
++ * So the registers live in s_ac97_regs now. The page is no-access, and every
++ * access, read or write, is decoded and served from that copy under one lock
++ * (mmio_decode.h on Windows x86-64, the A64 or x86-64 decoder on POSIX). The
++ * page never opens, so there is no window. The controller answers a write
++ * that sets RR at once: the bit never reaches the registers, and the read
++ * that follows finds it clear. Only DirectSound touches these registers, a
++ * few times per voice setup, so a fault for each access costs nothing that
++ * shows.
++ *
++ * On Windows an instruction the decoder does not know takes the old path
++ * (open the page, step the instruction, sweep, close), logged once. Being
++ * wrong about an instruction would corrupt a register rather than fail
++ * visibly; the old path stays correct for the thread that faulted.
+  *
+  * Only RR. Bit 0 is RPBM, run/pause bus master, which software owns.
+  */
+ #define AC97_NABM_OFFSET  0x400000u   /* 0xFEC00000 within the MCPX aperture */
+ #define AC97_TRAP_BYTES   0x1000u
++#define AC97_REGS_MAX     0x10000u    /* the largest host page the trap covers */
+ #define AC97_RR           0x02u
+ 
+ static void *g_ac97_page = NULL;      /* host address of the trapped page */
+ static void *g_ac97_veh  = NULL;
+-static RECOMP_TLS int s_ac97_stepping = 0;
++static size_t g_ac97_hsize = AC97_TRAP_BYTES;   /* bytes trapped: a host page */
++/* The registers: the page's contents, kept here once the page is trapped. */
++static uint8_t s_ac97_regs[AC97_REGS_MAX];
++/* One access at a time: an access is a read, a write and, for a
++ * read-modify-write instruction, both, and the RR sweep follows the write. */
++static volatile LONG s_ac97_lock;
++static volatile LONG s_ac97_trace = -1;          /* RECOMP_AC97_TRACE */
++
++static void ac97_lock(void)
++{
++    while (InterlockedExchange(&s_ac97_lock, 1))
++        ;
++}
+ 
+-static void ac97_clear_reset_bits(void)
++static void ac97_unlock(void)
++{
++    InterlockedExchange(&s_ac97_lock, 0);
++}
++
++/* The controller's reaction to a write: RR cleared in every channel.
++ *
++ * Every bus-master channel, not the three a PC AC'97 has. The generic
++ * controller has PCM In, PCM Out and Mic In at NABM +0x00, +0x10 and +0x20;
++ * the MCPX has more, and DDS9 walks a table of channel offsets rather than
++ * naming them. It reset the channel at +0x00 first and then one at +0x60 --
++ * which a three-entry list did not cover, so it spun on the second exactly as
++ * it had on the first. Sweeping the whole NABM block is both simpler and
++ * right: +0x0B is the control byte of whatever channel lives there, and RR is
++ * the same bit in all of them. */
++static void ac97_clear_reset_bits(uint8_t *regs)
+ {
+-    /* Every bus-master channel, not the three a PC AC'97 has.
+-     *
+-     * The generic controller has PCM In, PCM Out and Mic In at NABM +0x00,
+-     * +0x10 and +0x20; the MCPX has more, and DDS9 walks a table of channel
+-     * offsets rather than naming them. It reset the channel at +0x00 first
+-     * and then one at +0x60 -- which a three-entry list did not cover, so it
+-     * spun on the second exactly as it had on the first. Sweeping the whole
+-     * NABM block is both simpler and right: +0x0B is the control byte of
+-     * whatever channel lives there, and RR is the same bit in all of them. */
+     uint32_t off;
+ 
+-    for (off = 0x10B; off < 0x180; off += 0x10) {
+-        volatile uint8_t *r = (volatile uint8_t *)((char *)g_ac97_page + off);
+-        if (*r & AC97_RR)
+-            *r = (uint8_t)(*r & ~AC97_RR);
++    for (off = 0x10B; off < 0x180; off += 0x10)
++        if (regs[off] & AC97_RR)
++            regs[off] = (uint8_t)(regs[off] & ~AC97_RR);
++}
++
++/* The decoders' accessors, over s_ac97_regs. Called with s_ac97_lock held. */
++static uint64_t ac97_regs_rd(void *dev, uint32_t off, int size)
++{
++    uint64_t v = 0;
++
++    (void)dev;
++    if (size > 8)
++        size = 8;
++    if (off < g_ac97_hsize && size <= (int)(g_ac97_hsize - off))
++        memcpy(&v, s_ac97_regs + off, (size_t)size);
++    return v;
++}
++
++static void ac97_regs_wr(void *dev, uint32_t off, uint64_t v, int size)
++{
++    (void)dev;
++    if (size > 8)
++        size = 8;
++    if (off < g_ac97_hsize && size <= (int)(g_ac97_hsize - off))
++        memcpy(s_ac97_regs + off, &v, (size_t)size);
++    ac97_clear_reset_bits(s_ac97_regs);
++    if (s_ac97_trace < 0) {
++        const char *e = getenv("RECOMP_AC97_TRACE");
++        s_ac97_trace = (e && *e && *e != '0') ? 200 : 0;
++    }
++    if (s_ac97_trace > 0) {
++        s_ac97_trace--;
++        fprintf(stderr, "  [AC97] thread %lu wrote 0x%llX (%d bytes) at"
++                        " 0xFEC%05X\n", (unsigned long)GetCurrentThreadId(),
++                (unsigned long long)v, size, (unsigned)off);
+     }
+ }
+ 
++#if defined(_WIN32)
++#include "../platform/mmio_decode.h"
++
++/* The old path, for an instruction the decoder does not know: the page opens,
++ * the instruction runs against it, and the single step that follows copies
++ * the page back, sweeps RR and closes it. s_ac97_lock is held from the
++ * fault to the step, so no other access is served meanwhile; a plain access
++ * from another thread while the page is open still bypasses it, which is
++ * why this is the fallback and not the rule. */
++static RECOMP_TLS int s_ac97_stepping = 0;
++
+ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
+ {
+-#if defined(_WIN32)
+     DWORD code = ep->ExceptionRecord->ExceptionCode;
+     DWORD old;
+ 
+     if (!g_ac97_page)
+         return EXCEPTION_CONTINUE_SEARCH;
+ 
+-    /* Second half: the faulting write has now executed. Apply what the
+-     * controller would have done and close the page again. Thread-local,
+-     * because another thread must not mistake its own single-step for this
+-     * one -- and re-protecting from the wrong thread would strand this one
+-     * mid-step. */
+     if (code == EXCEPTION_SINGLE_STEP && s_ac97_stepping) {
+         s_ac97_stepping = 0;
+-        ac97_clear_reset_bits();
+-        VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READONLY, &old);
++        memcpy(s_ac97_regs, g_ac97_page, AC97_TRAP_BYTES);
++        ac97_clear_reset_bits(s_ac97_regs);
++        VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_NOACCESS, &old);
++        ac97_unlock();
+         ep->ContextRecord->EFlags &= ~0x100u;   /* clear TF */
+         return EXCEPTION_CONTINUE_EXECUTION;
+     }
+ 
+     if (code == EXCEPTION_ACCESS_VIOLATION
+-            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
++            && ep->ExceptionRecord->ExceptionInformation[0] <= 1) {
+         uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+ 
+         if (fault >= (uintptr_t)g_ac97_page
+                 && fault < (uintptr_t)g_ac97_page + AC97_TRAP_BYTES) {
++            uint32_t off = (uint32_t)(fault - (uintptr_t)g_ac97_page);
++            static volatile LONG said;
++
++            ac97_lock();
++            if (mmio_emulate(ep->ContextRecord, off, NULL,
++                             ac97_regs_rd, ac97_regs_wr)) {
++                ac97_unlock();
++                return EXCEPTION_CONTINUE_EXECUTION;
++            }
++            if (!InterlockedExchange(&said, 1)) {
++                const uint8_t *ip = (const uint8_t *)ep->ContextRecord->Rip;
++                fprintf(stderr, "  AC97: instruction %02X %02X %02X %02X at"
++                        " 0xFEC%05X not decoded; stepping it on the open"
++                        " page\n", ip[0], ip[1], ip[2], ip[3], (unsigned)off);
++                fflush(stderr);
++            }
+             if (!VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                                PAGE_READWRITE, &old))
++                                PAGE_READWRITE, &old)) {
++                ac97_unlock();
+                 return EXCEPTION_CONTINUE_SEARCH;
++            }
++            memcpy(g_ac97_page, s_ac97_regs, AC97_TRAP_BYTES);
+             s_ac97_stepping = 1;
+-            ep->ContextRecord->EFlags |= 0x100u;   /* TF: step the write */
+-            return EXCEPTION_CONTINUE_EXECUTION;
++            ep->ContextRecord->EFlags |= 0x100u;   /* TF: step it */
++            return EXCEPTION_CONTINUE_EXECUTION;   /* the step unlocks */
+         }
+     }
+-#else
+-    /* The non-Windows VEH shim never fires and EXCEPTION_POINTERS is
+-     * opaque there, so there is nothing to decode. */
+-    (void)ep;
+-    (void)s_ac97_stepping;
+-    (void)ac97_clear_reset_bits;
+-#endif
+     return EXCEPTION_CONTINUE_SEARCH;
+ }
++#endif
+ 
+ #if !defined(_WIN32) && (defined(__aarch64__) \
+         || (defined(__x86_64__) && defined(__linux__)))
+@@ -665,28 +771,12 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
+ #include "../platform/mmio_decode_x86_64.h"
+ #endif
+ #include <sys/mman.h>
+-static size_t g_ac97_hsize;    /* host page: 16 KB on arm64 Darwin */
+-
+-static uint64_t ac97_posix_rd(void *dev, uint32_t off, int size)
+-{
+-    uint64_t v = 0;
+-    memcpy(&v, (char *)dev + off, size > 8 ? 8 : size);
+-    return v;
+-}
+-
+-static void ac97_posix_wr(void *dev, uint32_t off, uint64_t v, int size)
+-{
+-    memcpy((char *)dev + off, &v, size > 8 ? 8 : size);
+-}
+-
+-/* POSIX arm64 half of the AC'97 write trap: the page is PROT_READ, so a
+- * write arrives as SIGBUS/SIGSEGV; the title's fault handler reaches this
+- * through xbox_PosixMmioFault before reporting. The store is emulated onto
+- * the page (open for the moment), the controller's reaction applied, and the
+- * page closed again. Returns 1 when the fault was this trap and the access
+- * was serviced. */
+-static volatile int g_ac97_posix_lock;
+ 
++/* POSIX half of the AC'97 trap: the page is PROT_NONE, so every access
++ * arrives as SIGBUS/SIGSEGV; the title's fault handler reaches this through
++ * xbox_PosixMmioFault before reporting. The access is emulated against
++ * s_ac97_regs and the page stays closed. Returns 1 when the fault was this
++ * trap and the access was serviced. */
+ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
+ {
+     int ok;
+@@ -694,43 +784,25 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
+     if (!g_ac97_page || fault < (uintptr_t)g_ac97_page
+             || fault >= (uintptr_t)g_ac97_page + g_ac97_hsize)
+         return 0;
+-    /* One trap at a time. The page is open process-wide while the store is
+-     * emulated, so a second thread trapping in that window would have its
+-     * page closed under it by the first thread's mprotect and fault inside
+-     * the emulation. Spin: the window is a few hundred instructions, and a
+-     * plain store from another thread while the page is open is still
+-     * caught by the sweep below if it lands before it; one landing between
+-     * the sweep and the close keeps its RR bit until the next trap. That
+-     * residual needs two threads resetting channels at once, which
+-     * DirectSound's single-threaded init never does. */
+-    while (__atomic_exchange_n(&g_ac97_posix_lock, 1, __ATOMIC_ACQUIRE))
+-        ;
+-    /* Not opened: the emulated store would fault again on this thread,
+-     * which holds the lock it would then spin on. Let it be reported. */
+-    if (mprotect(g_ac97_page, g_ac97_hsize, PROT_READ | PROT_WRITE) != 0) {
+-        __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
+-        return 0;
+-    }
++    ac97_lock();
+ #if defined(__aarch64__)
+     ok = mmio_emulate_a64((ucontext_t *)ucv,
+                           (uint32_t)(fault - (uintptr_t)g_ac97_page),
+-                          g_ac97_page, ac97_posix_rd, ac97_posix_wr);
++                          NULL, ac97_regs_rd, ac97_regs_wr);
+ #else
+     ok = mmio_emulate_x86_64((ucontext_t *)ucv,
+                              (uint32_t)(fault - (uintptr_t)g_ac97_page),
+-                             g_ac97_page, ac97_posix_rd, ac97_posix_wr);
++                             NULL, ac97_regs_rd, ac97_regs_wr);
+ #endif
+-    if (ok)
+-        ac97_clear_reset_bits();
+-    mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
+-    __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
++    ac97_unlock();
+     return ok;
+ }
+ #endif
+ 
+ /* Arm the trap. Called once the MCPX aperture exists, and only alongside the
+  * rest of RECOMP_AC97_READY: a title that never gets as far as resetting a
+- * channel has nothing to gain from it, and the page fault costs something. */
++ * channel has nothing to gain from it, and the page fault costs something.
++ * What the page holds by then (the codec-ready bit) becomes the registers. */
+ static void ac97_arm_write_trap(void)
+ {
+     DWORD old;
+@@ -739,7 +811,7 @@ static void ac97_arm_write_trap(void)
+         return;
+ #if !defined(_WIN32) && !defined(__aarch64__) \
+         && !(defined(__x86_64__) && defined(__linux__))
+-    /* No POSIX decoder for this host's stores: a trapped write would be a
++    /* No POSIX decoder for this host's stores: a trapped access would be a
+      * fault nothing services. Leave the page writable. */
+     (void)old;
+     fprintf(stderr, "  AC97: bus-master write trap not available on this"
+@@ -747,40 +819,50 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32) && (defined(__aarch64__) \
++        || (defined(__x86_64__) && defined(__linux__)))
+     (void)old;
+     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
+     if (g_ac97_hsize < AC97_TRAP_BYTES)
+         g_ac97_hsize = AC97_TRAP_BYTES;
+-    if (mprotect(g_ac97_page, g_ac97_hsize, PROT_READ) != 0) {
++    if (g_ac97_hsize > AC97_REGS_MAX) {
++        g_ac97_page = NULL;
++        fprintf(stderr, "  AC97: host page larger than the register copy;"
++                        " a channel reset will spin\n");
++        return;
++    }
++    memcpy(s_ac97_regs, g_ac97_page, g_ac97_hsize);
++    if (mprotect(g_ac97_page, g_ac97_hsize, PROT_NONE) != 0) {
+         g_ac97_page = NULL;
+-        fprintf(stderr, "  AC97: could not arm the bus-master write trap;"
++        fprintf(stderr, "  AC97: could not arm the bus-master trap;"
+                         " a channel reset will spin\n");
+         return;
+     }
+-    fprintf(stderr, "  AC97: bus-master writes trapped at 0x%08X"
+-                    " (POSIX; channel reset completes on write)\n",
+-            XBOX_MCPX_BASE + AC97_NABM_OFFSET);
++    fprintf(stderr, "  AC97: bus-master registers trapped at 0x%08X"
++                    " (POSIX; every access emulated, channel reset completes"
++                    " on write)\n", XBOX_MCPX_BASE + AC97_NABM_OFFSET);
+     return;
+-#endif
++#elif defined(_WIN32)
++    memcpy(s_ac97_regs, g_ac97_page, AC97_TRAP_BYTES);
+     /* First, so it runs before the game target's own crash reporter, which
+-     * would otherwise print the write as an access violation. */
++     * would otherwise print the access as an access violation. */
+     g_ac97_veh = AddVectoredExceptionHandler(1, ac97_write_veh);
+     if (!g_ac97_veh
+             || !VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                               PAGE_READONLY, &old)) {
++                               PAGE_NOACCESS, &old)) {
+         if (g_ac97_veh) {
+             RemoveVectoredExceptionHandler(g_ac97_veh);
+             g_ac97_veh = NULL;
+         }
+         g_ac97_page = NULL;
+-        fprintf(stderr, "  AC97: could not arm the bus-master write trap;"
++        fprintf(stderr, "  AC97: could not arm the bus-master trap;"
+                         " a channel reset will spin\n");
+         return;
+     }
+-    fprintf(stderr, "  AC97: bus-master writes trapped at 0x%08X"
+-                    " (channel reset completes on write)\n",
+-            XBOX_MCPX_BASE + AC97_NABM_OFFSET);
++    fprintf(stderr, "  AC97: bus-master registers trapped at 0x%08X"
++                    " (every access emulated, channel reset completes on"
++                    " write)\n", XBOX_MCPX_BASE + AC97_NABM_OFFSET);
++#endif
+ }
+ 
+ /*
+@@ -823,8 +905,9 @@ extern bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+ 
+ /* Win32: call from the title's VEH for an access violation; on 1, return
+  * EXCEPTION_CONTINUE_EXECUTION. APU, then OHCI. The AC'97 page needs no call
+- * here: its trap is a VEH of its own, installed first, because it single-steps
+- * the write and so has to see the EXCEPTION_SINGLE_STEP that follows. */
++ * here: its trap is a VEH of its own, installed first, because its fallback
++ * single-steps an instruction the decoder does not know and so has to see the
++ * EXCEPTION_SINGLE_STEP that follows. */
+ int xbox_VehMmioFault(void *exception_pointers)
+ {
+     PEXCEPTION_POINTERS ep = (PEXCEPTION_POINTERS)exception_pointers;
+@@ -1924,7 +2007,35 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                 + g_memory_offset) = GetTickCount();
  
@@ -1233,7 +2106,7 @@ index 36739a1..7a6ec2c 100644
      }
      return 0;
  }
-@@ -1976,7 +2022,19 @@ uint32_t g_xbox_code_hi = 0;
+@@ -1976,7 +2087,19 @@ uint32_t g_xbox_code_hi = 0;
  /* Global registers for recompiled code (via recomp_types.h) */
  /* Each guest thread's TIB. The first thread uses the one the loader built;
   * a spawned thread gets its own from xbox_AllocThreadTib(). */
@@ -1253,7 +2126,7 @@ index 36739a1..7a6ec2c 100644
  
  /* The shape of the TLS block the loader built, so a new thread can be
   * given one just like it: where the initialised image data starts, how
-@@ -1984,8 +2042,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+@@ -1984,8 +2107,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
   * at is. Zero total means the image had no TLS directory. */
  static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
  
@@ -1264,7 +2137,7 @@ index 36739a1..7a6ec2c 100644
  
  #ifdef RECOMP_ABI_CHECK
  /* Report a lifted function that returned without restoring ebx/esi/edi.
-@@ -2047,9 +2107,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+@@ -2047,9 +2172,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
  #endif
  
  /* SEH frame pointer bridge (see recomp_types.h for explanation) */
@@ -1276,7 +2149,7 @@ index 36739a1..7a6ec2c 100644
  
  /* Set once at startup. The generated code reads it at the ret of every
   * --force-return function, so it has to be cheap and it has to default to
-@@ -2058,6 +2120,7 @@ RECOMP_TLS int g_fp_top = 0;
+@@ -2058,6 +2185,7 @@ RECOMP_TLS int g_fp_top = 0;
  int g_force_return = 0;
  /* x87 control and status. The reset default masks every exception and
   * rounds to nearest, which is what the CRT expects before _control87. */
@@ -1284,7 +2157,7 @@ index 36739a1..7a6ec2c 100644
  RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
  RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
  RECOMP_TLS int g_fp_cmp = 0;
-@@ -2066,6 +2129,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+@@ -2066,6 +2194,7 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
  /* Defined below, with the other guest registers. */
  extern RECOMP_TLS uint32_t g_ebp;
  extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
@@ -1292,7 +2165,7 @@ index 36739a1..7a6ec2c 100644
  
  /* ---- non-local jumps ---------------------------------------------------
   *
-@@ -2769,13 +2833,17 @@ void xbox_WatchdogStart(void)
+@@ -2769,13 +2898,17 @@ void xbox_WatchdogStart(void)
  }
  
  /* SSE. 128 bits of architectural state, per-thread like the rest. */
@@ -1310,7 +2183,7 @@ index 36739a1..7a6ec2c 100644
  
  /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
   * ABI's resting state and what almost every one of them does -- so this is
-@@ -2784,10 +2852,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
+@@ -2784,10 +2917,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
   * `std; repne scasb`, and memmove goes backwards when its regions overlap the
   * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
   * in different lifted bodies of the same guest routine. */
@@ -1325,7 +2198,7 @@ index 36739a1..7a6ec2c 100644
  
  /* ICALL trace ring buffer */
  volatile uint32_t g_icall_trace[16] = {0};
-@@ -2907,7 +2979,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2907,7 +3044,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
           * instead. Each fixed window is carved out of the span as it is
           * mapped, and guest_vmem's range is handed over just before
           * guest_vmem_init. Off by default; the stock span is unchanged. */
@@ -1334,7 +2207,7 @@ index 36739a1..7a6ec2c 100644
              g_span_size = (size_t)1 << 32;
              g_span_whole_window = 1;
          }
-@@ -4384,7 +4456,15 @@ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
+@@ -4384,7 +4521,15 @@ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
                                                 /* 1 = page belongs to a block */
  static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
  static uint32_t g_contig_pages_in_use;
@@ -1351,7 +2224,7 @@ index 36739a1..7a6ec2c 100644
  static uint32_t g_contig_first_free = 1;       /* no free page below this */
  static uint32_t g_contig_allocs, g_contig_frees;
  static uint32_t g_contig_peak_pages;
-@@ -4656,7 +4736,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4656,7 +4801,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
   * Never decreases, so a freed-and-reused texture stays addressable. */
  uint32_t xbox_ContiguousAllocatedBytes(void)
  {
@@ -1922,7 +2795,7 @@ index deeb2c2..e02c90b 100644
      explicit_bzero(ptr, cnt);
  #endif
 diff --git a/src/usb/ohci.c b/src/usb/ohci.c
-index 94c6b17..cb7d0c9 100644
+index 94c6b17..016fb09 100644
 --- a/src/usb/ohci.c
 +++ b/src/usb/ohci.c
 @@ -59,9 +59,13 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
@@ -2053,7 +2926,17 @@ index 94c6b17..cb7d0c9 100644
  
      if (!(enable & INTR_MIE) || !(enable & source))
          return;
-@@ -1127,7 +1176,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+@@ -1080,6 +1129,9 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+     int      held_off_warned = 0, held_off_forced = 0, gated = 0;
+     unsigned last_ack = 0;
+     unsigned first_port = 0, settle = 0;
++    /* For the [IRQ] wait log, which names the gate's holder by thread id. */
++    fprintf(stderr, "  [OHCI] controller thread is tid %lu\n",
++            (unsigned long)GetCurrentThreadId());
+ 
+     (void)unused;
+     {
+@@ -1127,7 +1179,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
              if (port >= s_ndp) port = s_ndp - 1u;
              hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
@@ -2062,7 +2945,7 @@ index 94c6b17..cb7d0c9 100644
              plugged = 1;
              s_plugged_pads = 1;
              first_port = port;
-@@ -1145,7 +1194,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+@@ -1145,7 +1197,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              if (++settle > 50) {                 /* ~1 s after the last */
                  unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
                  hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
@@ -2071,7 +2954,7 @@ index 94c6b17..cb7d0c9 100644
                  fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
                          s_plugged_pads + 1, port + 1, 10);
                  fflush(stderr);
-@@ -1177,7 +1226,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+@@ -1177,7 +1229,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
               * controller zeroes, so a dword write is what hardware does. */
              if (hcca)
                  wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
@@ -2080,7 +2963,7 @@ index 94c6b17..cb7d0c9 100644
          }
  
          /* Be the bus master. ControlListEnable in HcControl says the driver
-@@ -1219,13 +1268,13 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+@@ -1219,13 +1271,13 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
           && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
              if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
                                &pass_done))
@@ -2096,7 +2979,7 @@ index 94c6b17..cb7d0c9 100644
          }
  
          /* One done queue per pass, covering all three lists.
-@@ -1516,6 +1565,48 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
+@@ -1516,6 +1568,48 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
  #endif
  }
  

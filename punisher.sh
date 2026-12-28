@@ -301,11 +301,40 @@ game_dir_with_mods() {    # game_dir_with_mods <base dir> <copy whole base?>
 play() {
     [ -x "$BIN" ] || fail 45 "The game isn't built yet. Set it up again on the game's page (the first build takes 10 to 30 minutes)."
     if [ "$WIN" = 1 ]; then
-        if tasklist //FI "IMAGENAME eq punisher_recomp.exe" //FO CSV //NH 2>/dev/null | grep -qi '"punisher_recomp.exe"'; then
+        # Each copy as "<pid> <responding>". Responding is False for a window
+        # that is hung: a copy still closing, or one stuck in its exit -- an
+        # older version could hang there and stay behind, unseen, holding the
+        # saves, and every Play after it was refused here.
+        game_procs() {
+            powershell.exe -NoProfile -NonInteractive -Command \
+                'foreach ($x in @(Get-Process punisher_recomp -ErrorAction SilentlyContinue)) { "$($x.Id) $($x.Responding)" }' \
+                2>/dev/null | tr -d '\r'
+        }
+        local procs i pid
+        procs="$(game_procs)"
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ -z "$procs" ] && break
+            echo "$procs" | grep -q ' True$' && break      # a game that is running
+            sleep 1; procs="$(game_procs)"
+        done
+        if echo "$procs" | grep -q ' True$'; then
             fail 44 "The Punisher is already running. Close it, then try again."
         fi
-    elif pgrep -f -- "$(printf '%s' "$BIN" | sed 's/[][\.*^$(){}+?|]/\\&/g')" >/dev/null 2>&1; then
-        fail 44 "The Punisher is already running. Close it, then try again."
+        for pid in $(echo "$procs" | awk '$2 == "False" { print $1 }'); do
+            echo "[PLAY] an earlier copy of the game (pid $pid) is stuck: ending it" >&2
+            taskkill //F //PID "$pid" >/dev/null 2>&1
+        done
+    else
+        # A copy that is closing gets a few seconds (it ends within 6 s).
+        local pat i
+        pat="$(printf '%s' "$BIN" | sed 's/[][\.*^$(){}+?|]/\\&/g')"
+        for i in 1 2 3 4 5 6 7 8; do
+            pgrep -f -- "$pat" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        if pgrep -f -- "$pat" >/dev/null 2>&1; then
+            fail 44 "The Punisher is already running. Close it, then try again."
+        fi
     fi
     if [ -d "$DATA/.prepare.lock" ]; then
         fail 44 "The Punisher is being set up. Wait for the setup to finish, then try again."

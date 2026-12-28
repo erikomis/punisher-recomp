@@ -37,6 +37,8 @@ void punisher_controllers_hints(void);
 void punisher_controllers_init(void);
 void punisher_controllers_event(const SDL_Event *ev);
 int  punisher_quit_held(void);       /* Start+Back held 2 s */
+int  punisher_quit_test_poll(void);  /* host_quit.c: PUNISHER_QUIT_AFTER */
+void punisher_quit_now(int code, const char *why, void (*save_caches)(void));
 
 /* SDL_AndroidSendMessage command (SDL's user range starts at 0x8000);
  * PunisherActivity.COMMAND_QUIT is the same number. */
@@ -77,6 +79,17 @@ static void save_caches(Uint32 wait_ms)
     Uint32 t0 = SDL_GetTicks();
     while (!nv_vk_cache_saved(t) && SDL_GetTicks() - t0 < wait_ms)
         SDL_Delay(5);
+}
+
+/* Quitting: the pipeline cache, then the activity closed first
+ * (PunisherActivity.onUnhandledMessage), so the game leaves the screen and
+ * the recents list instead of the system finding a dead process behind a
+ * live task; the UI thread gets a moment to do it. */
+static void quit_save_and_close(void)
+{
+    save_caches(1000);
+    if (SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0) == 0)
+        SDL_Delay(300);
 }
 
 static int env_int(const char *name, int dflt)
@@ -276,6 +289,20 @@ int punisher_host_window_main(int (*guest_main)(void));
 int punisher_host_window_main(int (*guest_main)(void))
 {
     int quit = 0, done = 0, w = 0, h = 0;
+    static int s_entered;
+
+    /* Once a process. SDL's activity runs SDL_main again when a new activity
+     * starts in a process an earlier one left alive, and the game's memory,
+     * threads and kernel state are still the first run's: it would show a
+     * black screen. PunisherActivity starts a fresh process before that
+     * happens; this is the backstop. */
+    if (s_entered++) {
+        fprintf(stderr, "[ANDROID] the game was started again in a process where it "
+                "already ran: ending the process (start it again)\n");
+        SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0);
+        SDL_Delay(300);
+        _exit(0);
+    }
 
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
@@ -320,9 +347,19 @@ int punisher_host_window_main(int (*guest_main)(void))
 
     while (!quit && !done) {
         SDL_Event ev;
+        int test;
         if (punisher_quit_held()) {
-            quit = 1;
+            quit = 2;
             break;
+        }
+        /* The test hook (PUNISHER_QUIT_AFTER in env.txt): the Start+Back
+         * hold, or the activity finished as the system finishes it -- that
+         * comes back here as SDL_QUIT, from SDLActivity.onDestroy. */
+        if ((test = punisher_quit_test_poll()) == 3) {
+            quit = 2;
+            break;
+        } else if (test) {
+            SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0);
         }
         if (!SDL_WaitEventTimeout(&ev, 100))
             continue;
@@ -358,13 +395,12 @@ int punisher_host_window_main(int (*guest_main)(void))
         } while (SDL_PollEvent(&ev));
     }
     /* Leaving ends the process: lifted code cannot be stopped mid-flight.
-     * Close the activity first (PunisherActivity.onUnhandledMessage), so the
-     * game leaves the screen and the recents list instead of the system
-     * finding a dead process behind a live task; give the UI thread a
-     * moment to do it. */
-    if (quit)
-        save_caches(1000);
-    if (quit && SDL_AndroidSendMessage(PUNISHER_ANDROID_QUIT, 0) == 0)
-        SDL_Delay(300);
-    exit(done ? s_guest_rc : 0);
+     * host_quit.c lets a save being written finish, and ends the process
+     * outright if leaving hangs: a process left alive would be reused by the
+     * next start (see s_entered). */
+    punisher_quit_now(done ? s_guest_rc : 0,
+                      done ? "the game returned" : quit == 2
+                      ? "Start+Back held: quitting" : "the activity is closing: quitting",
+                      quit ? quit_save_and_close : NULL);
+    return 0;
 }
